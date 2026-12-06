@@ -30,10 +30,20 @@ Protocol (JSON objects):
     {"t":"inv","to":name}                    invite to the room you are in
     {"t":"s",...}  {"t":"shot","w":0|1}      relayed to the room
     {"t":"hit","to":id,"d":dmg,"w":w}        relayed only to player `to`
-    {"t":"kill","by":id,"on":id,"w":w}       relayed to the room
+    {"t":"kill","by":id,"on":id,"w":w,"g":gun,"did":dropid,"px":x,"py":y,"pz":z}
+                                             relayed to the room (g/did/px/py/pz = the gun the
+                                             dead player drops, extra fields are passed through)
+    {"t":"pick","did":dropid}                a dropped gun was taken, relayed to the room
     {"t":"rcfg","host":id,"map":..,"limit":N} room settings from the host, relayed to the room
     {"t":"rgo","map":..,"limit":N}            host pressed START, relayed to the room
+    {"t":"sync","d":{settings},"gun":id}      save sensitivity / gyro / layout / equipped gun on the account
+    {"t":"agive","to":name,"g":gun}           ADMIN: give a locked gun to a player
+    {"t":"arevoke","to":name,"g":gun}         ADMIN: take a locked gun away again
+    {"t":"aann","m":text}                     ADMIN: global message (chat command "/ann text" does the same)
   server -> client
+    {"t":"acct","d":{settings},"gun":id,"owned":[..],"locked":[..],"admin":bool,"admins":[names]}
+                                             sent after every login and whenever the gun list changes
+    {"t":"ann","n":admin,"m":text}           global message, shown at the top centre for everybody online
     {"t":"auth","ok":true,"id":N} / {"t":"auth","ok":false,"err":".."}
     {"t":"room","code":..,"seed":..,"mode":..,"you":id,"players":[{"id":..,"name":..}]}
     {"t":"hist","msgs":[{"n":..,"m":..}]}  {"t":"chat","n":name,"m":text}
@@ -52,6 +62,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -80,7 +91,71 @@ NAME_RX = re.compile(r"^[A-Za-z0-9_]{3,12}$")
 HASH_RX = re.compile(r"^[0-9a-fA-F]{64}$")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+# ---- admins + locked guns -------------------------------------------------
+# ADMIN_NAMES: these usernames are admins (comma separated in KRM_ADMINS).
+# KRM_ADMIN_HASH (recommended): sha256 of YOUR password. When it is set, nobody can log in as an
+#   admin name without that password, even if the host wiped the accounts file and anyone could
+#   otherwise register "Kyergg" first.
+#     python3 -c "import hashlib;print(hashlib.sha256(b'YOUR_PASSWORD').hexdigest())"
+# LOCKED_GUNS: gun ids (the keys of GUNS in main.gd) that only admins own until an admin gives them.
+ADMIN_NAMES = [n.strip() for n in os.environ.get("KRM_ADMINS", "Kyergg").split(",") if n.strip()]
+ADMIN_SET = {n.lower() for n in ADMIN_NAMES}
+ADMIN_HASH = os.environ.get("KRM_ADMIN_HASH", "").strip().lower()
+LOCKED_GUNS = [g.strip() for g in os.environ.get("KRM_LOCKED_GUNS", "kilo").split(",") if g.strip()]
+DEFAULT_GUN = "krm"
+GUN_RX = re.compile(r"^[a-z0-9_]{1,24}$")
+ANN_MAX_LEN = 100
+ANN_GAP = 2.0              # seconds between global messages
+SAVE_EVERY = 3.0           # settings are written to disk at most this often
+
+# settings the account keeps (everything else the client sends is ignored)
+CFG_FLOATS = {"sens": (0.1, 6.0), "ads_mult": (0.1, 3.0), "gyro_sens": (0.05, 10.0),
+              "gyro_ads_sens": (0.05, 10.0), "ui_scale": (0.3, 2.5), "ui_opacity": (0.05, 1.0),
+              "fire_ads_swipe_sens": (0.1, 6.0)}
+CFG_BOOLS = ("inv_y", "gyro_inv_x", "gyro_inv_y", "gyro_swap", "joy_fixed", "dmg_text",
+             "tp_view", "hold_ads", "fire_ads")
+CFG_ELEMS = ("joy", "fire", "fire2", "jump", "ads", "crouch", "reload", "knife")
+
 log = logging.getLogger("krm")
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def clamp(v, lo, hi):
+    return min(max(float(v), lo), hi)
+
+
+def clean_cfg(d):
+    """Keep only known settings with sane values (never trust the client)."""
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    for k, (lo, hi) in CFG_FLOATS.items():
+        if _num(d.get(k)):
+            out[k] = round(clamp(d[k], lo, hi), 3)
+    for k in CFG_BOOLS:
+        if isinstance(d.get(k), bool):
+            out[k] = d[k]
+    gm = d.get("gyro_mode")
+    if isinstance(gm, int) and not isinstance(gm, bool) and 0 <= gm <= 2:
+        out["gyro_mode"] = gm
+    lay = d.get("layout")
+    if isinstance(lay, dict):
+        cl = {}
+        for k in CFG_ELEMS:
+            a = lay.get(k)
+            if isinstance(a, list) and len(a) >= 3 and all(_num(x) for x in a[:3]):
+                cl[k] = [round(clamp(a[0], 0.0, 1.0), 4), round(clamp(a[1], 0.0, 1.0), 4),
+                         round(clamp(a[2], 0.2, 4.0), 3)]
+        out["layout"] = cl
+    return out
+
+
+def clean_text(s, limit):
+    text = "".join(ch for ch in str(s) if ch.isprintable()).strip()
+    return " ".join(text.split())[:limit]
 
 
 # ------------------------------------------------------------------ accounts
@@ -91,6 +166,7 @@ class Accounts:
     def __init__(self, path):
         self.path = path
         self.data = {}
+        self.dirty = False
         if os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
@@ -104,7 +180,15 @@ class Accounts:
             "sha256", client_hash.lower().encode(), bytes.fromhex(salt), 50_000
         ).hex()
 
+    def save_soon(self):
+        self.dirty = True
+
+    def flush(self):
+        if self.dirty:
+            self._save()
+
     def _save(self):
+        self.dirty = False
         try:
             d = os.path.dirname(os.path.abspath(self.path))
             fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
@@ -132,6 +216,34 @@ class Accounts:
         self.data[name] = {"salt": salt, "key": self._key(client_hash, salt),
                            "created": int(time.time())}
         self._save()
+        return True
+
+    def force(self, name, client_hash):
+        """(Re)create an account with exactly this password (used for the admin password in KRM_ADMIN_HASH)."""
+        k = self._find(name) or name
+        rec = self.data.get(k, {"created": int(time.time())})
+        salt = secrets.token_hex(16)
+        rec["salt"] = salt
+        rec["key"] = self._key(client_hash, salt)
+        self.data[k] = rec
+        self._save()
+        return k
+
+    def profile(self, name):
+        """-> (settings dict, granted locked guns, equipped gun)"""
+        k = self._find(name)
+        r = self.data.get(k, {}) if k else {}
+        return dict(r.get("cfg", {})), list(r.get("guns", [])), str(r.get("gun", DEFAULT_GUN))
+
+    def update(self, name, now=False, **fields):
+        k = self._find(name)
+        if k is None:
+            return False
+        self.data[k].update(fields)
+        if now:
+            self._save()
+        else:
+            self.save_soon()
         return True
 
     def check(self, name, client_hash):
@@ -261,6 +373,7 @@ class Client:
         self._win_count = 0
         self.last_chat = 0.0
         self.last_invite = 0.0
+        self.last_ann = 0.0
 
     def send(self, obj):
         self.t.send(json.dumps(obj, separators=(",", ":")))
@@ -323,6 +436,9 @@ class Server:
             return c.send({"t": "auth", "ok": False, "err": "Username: 3-12 letters, numbers or _"})
         if not HASH_RX.match(h):
             return c.send({"t": "auth", "ok": False, "err": "Bad password data"})
+        is_adm = name.lower() in ADMIN_SET
+        if is_adm and ADMIN_HASH and h.lower() != ADMIN_HASH:
+            return c.send({"t": "auth", "ok": False, "err": "Wrong username or password"})
         if reg:
             if not self.accounts.register(name, h):
                 return c.send({"t": "auth", "ok": False, "err": "That username is taken"})
@@ -330,6 +446,8 @@ class Server:
             log.info("registered %s", name)
         else:
             canon = self.accounts.check(name, h)
+            if canon is None and is_adm and ADMIN_HASH:
+                canon = self.accounts.force(name, h)      # admin password = KRM_ADMIN_HASH
             if canon is None:
                 if self.auto_create and not self.accounts.exists(name):
                     self.accounts.register(name, h)
@@ -348,6 +466,7 @@ class Server:
         c.send({"t": "auth", "ok": True, "id": c.id, "name": canon})
         log.info("login %s (id %d) from %s", canon, c.id, c.addr)
         c.send({"t": "hist", "msgs": list(self.history)})
+        self.send_acct(c)
         now = time.time()
         for ts, msg in self.pending.pop(canon.lower(), []):
             if now - ts < PENDING_TTL:
@@ -377,6 +496,100 @@ class Server:
                 "mode": room.mode, "you": c.id, "players": players})
         room.broadcast({"t": "joined", "id": c.id, "name": c.name}, except_id=c.id)
 
+    # ---- account data: settings, guns, admin
+    def is_admin(self, name):
+        return name.lower() in ADMIN_SET
+
+    def owned(self, name):
+        """Locked guns this player may use. Admins own all of them."""
+        if self.is_admin(name):
+            return list(LOCKED_GUNS)
+        guns = self.accounts.profile(name)[1]
+        return [g for g in LOCKED_GUNS if g in guns]
+
+    def can_use(self, name, gun):
+        return bool(GUN_RX.match(gun)) and (gun not in LOCKED_GUNS or gun in self.owned(name))
+
+    def send_acct(self, c, gift=None, revoked=None):
+        cfg, _, gun = self.accounts.profile(c.name)
+        if not self.can_use(c.name, gun):
+            gun = DEFAULT_GUN
+            self.accounts.update(c.name, gun=gun)
+        msg = {"t": "acct", "d": cfg, "gun": gun, "owned": self.owned(c.name),
+               "locked": LOCKED_GUNS, "admin": self.is_admin(c.name), "admins": ADMIN_NAMES}
+        if gift:
+            msg["gift"] = gift
+        if revoked:
+            msg["revoked"] = revoked
+        c.send(msg)
+
+    def handle_sync(self, c, m):
+        fields = {}
+        cfg = clean_cfg(m.get("d"))
+        if cfg:
+            fields["cfg"] = cfg
+        gun = m.get("gun")
+        bad_gun = False
+        if isinstance(gun, str):
+            if self.can_use(c.name, gun):
+                fields["gun"] = gun
+            else:
+                bad_gun = True
+        if fields:
+            self.accounts.update(c.name, **fields)
+        if bad_gun:
+            c.send({"t": "err", "m": "You do not own that gun"})
+            self.send_acct(c)          # puts the client back on the gun it may use
+
+    def handle_admin(self, c, m):
+        t = m["t"]
+        if not self.is_admin(c.name):
+            log.warning("%s tried an admin command (%s)", c.name, t)
+            return c.send({"t": "err", "m": "Admins only"})
+        if t == "aann":
+            return self.announce(c, m.get("m", ""))
+        gun = str(m.get("g", LOCKED_GUNS[0] if LOCKED_GUNS else ""))
+        if gun not in LOCKED_GUNS:
+            return c.send({"t": "err", "m": "That gun is not locked"})
+        canon, target = self.find_user(m.get("to", ""))
+        if canon is None:
+            return c.send({"t": "err", "m": "Player not found"})
+        if self.is_admin(canon):
+            return c.send({"t": "info", "m": canon + " is an admin and already owns every gun"})
+        _, guns, cur = self.accounts.profile(canon)
+        if t == "agive":
+            if gun not in guns:
+                guns.append(gun)
+            self.accounts.update(canon, now=True, guns=guns)
+            note = "" if target else " (offline - they get it at next login)"
+            c.send({"t": "info", "m": "Gave %s to %s%s" % (gun.upper(), canon, note)})
+            log.info("admin %s gave %s to %s", c.name, gun, canon)
+            if target:
+                self.send_acct(target, gift=gun)
+        else:
+            guns = [g for g in guns if g != gun]
+            fields = {"guns": guns}
+            if cur == gun:
+                fields["gun"] = DEFAULT_GUN
+            self.accounts.update(canon, now=True, **fields)
+            c.send({"t": "info", "m": "Removed %s from %s" % (gun.upper(), canon)})
+            log.info("admin %s took %s from %s", c.name, gun, canon)
+            if target:
+                self.send_acct(target, revoked=gun)
+
+    def announce(self, c, text):
+        text = clean_text(text, ANN_MAX_LEN)
+        if not text:
+            return
+        now = time.monotonic()
+        if now - c.last_ann < ANN_GAP:
+            return c.send({"t": "err", "m": "Slow down"})
+        c.last_ann = now
+        out = {"t": "ann", "n": c.name, "m": text}
+        for o in self.online.values():
+            o.send(out)
+        log.info("announce by %s: %s", c.name, text)
+
     # ---- social: chat, who, friends, invites
     def find_user(self, name):
         """-> (canonical name or None, online Client or None)"""
@@ -399,10 +612,11 @@ class Server:
         del q[:-PENDING_MAX]
 
     def handle_chat(self, c, m):
-        text = "".join(ch for ch in str(m.get("m", "")) if ch.isprintable()).strip()
-        text = " ".join(text.split())[:CHAT_MAX_LEN]
+        text = clean_text(m.get("m", ""), CHAT_MAX_LEN)
         if not text:
             return
+        if self.is_admin(c.name) and text.lower().startswith("/ann "):
+            return self.announce(c, text[5:])
         now = time.monotonic()
         if now - c.last_chat < CHAT_MIN_GAP:
             return c.send({"t": "err", "m": "Slow down"})
@@ -464,7 +678,7 @@ class Server:
             target = room.members.get(to)
             if target is not None and target is not c:
                 target.send(m)
-        elif t in ("s", "shot", "kill", "rcfg", "rgo"):
+        elif t in ("s", "shot", "kill", "rcfg", "rgo", "pick"):
             room.broadcast(m, except_id=c.id)
 
     def dispatch(self, c, m):
@@ -477,7 +691,7 @@ class Server:
             return
         if t in ("create", "join"):
             self.handle_room(c, m)
-        elif t in ("s", "shot", "hit", "kill", "rcfg", "rgo"):
+        elif t in ("s", "shot", "hit", "kill", "rcfg", "rgo", "pick"):
             self.handle_game(c, m)
         elif t == "leave":
             self.leave_room(c)
@@ -489,6 +703,15 @@ class Server:
             self.handle_friend(c, m)
         elif t == "inv":
             self.handle_invite(c, m)
+        elif t == "sync":
+            self.handle_sync(c, m)
+        elif t in ("agive", "arevoke", "aann"):
+            self.handle_admin(c, m)
+
+    async def flush_loop(self):
+        while True:
+            await asyncio.sleep(SAVE_EVERY)
+            self.accounts.flush()
 
     def drop(self, c):
         self.leave_room(c)
@@ -599,8 +822,16 @@ async def main():
                                         limit=MAX_LINE * 2)
     log.info("KRM server listening on %s:%d (auto-create accounts: %s)",
              args.host, args.port, auto)
-    async with server:
-        await server.serve_forever()
+    if ADMIN_NAMES and not ADMIN_HASH:
+        log.warning("KRM_ADMIN_HASH is not set: whoever registers %s first becomes admin. "
+                    "Set KRM_ADMIN_HASH to the sha256 of your password.", ", ".join(ADMIN_NAMES))
+    flusher = asyncio.create_task(srv.flush_loop())
+    try:
+        async with server:
+            await server.serve_forever()
+    finally:
+        flusher.cancel()
+        srv.accounts.flush()
 
 
 if __name__ == "__main__":
@@ -608,4 +839,3 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         pass
-     
