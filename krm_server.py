@@ -31,6 +31,8 @@ Protocol (JSON objects):
     {"t":"s",...}  {"t":"shot","w":0|1}      relayed to the room
     {"t":"hit","to":id,"d":dmg,"w":w}        relayed only to player `to`
     {"t":"kill","by":id,"on":id,"w":w}       relayed to the room
+    {"t":"rcfg","host":id,"map":..,"limit":N} room settings from the host, relayed to the room
+    {"t":"rgo","map":..,"limit":N}            host pressed START, relayed to the room
   server -> client
     {"t":"auth","ok":true,"id":N} / {"t":"auth","ok":false,"err":".."}
     {"t":"room","code":..,"seed":..,"mode":..,"you":id,"players":[{"id":..,"name":..}]}
@@ -462,7 +464,7 @@ class Server:
             target = room.members.get(to)
             if target is not None and target is not c:
                 target.send(m)
-        elif t in ("s", "shot", "kill"):
+        elif t in ("s", "shot", "kill", "rcfg", "rgo"):
             room.broadcast(m, except_id=c.id)
 
     def dispatch(self, c, m):
@@ -475,7 +477,7 @@ class Server:
             return
         if t in ("create", "join"):
             self.handle_room(c, m)
-        elif t in ("s", "shot", "hit", "kill"):
+        elif t in ("s", "shot", "hit", "kill", "rcfg", "rgo"):
             self.handle_game(c, m)
         elif t == "leave":
             self.leave_room(c)
@@ -606,3 +608,4 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         pass
+     
