@@ -15,6 +15,13 @@ One port serves three kinds of connections:
 
 Environment:
     PORT              port to listen on (hosts like Render set this)
+    UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN   (database 1)
+    UPSTASH_REDIS_REST_URL_2 / _TOKEN_2 ... up to _5      (optional extra free databases: accounts are
+                      spread over them by username, so every free database adds its own storage and
+                      command limits. Keep the number of databases FIXED once players exist.)
+                      (free database at upstash.com). When both are set, ALL accounts (passwords, settings,
+                      layout, guns) are stored there and survive Render restarts. Without them the
+                      accounts only live in the local file, which free hosts wipe.
     KRM_AUTO_CREATE   "1" (default): an unknown username that logs in is
                       created on the spot. Free hosts wipe the disk when they
                       restart, so this lets players get their account back
@@ -69,7 +76,10 @@ import re
 import secrets
 import socket
 import tempfile
+import threading
+import zlib
 import time
+import urllib.request
 from collections import deque
 
 MAX_PLAYERS = 8
@@ -103,6 +113,39 @@ ADMIN_SET = {n.lower() for n in ADMIN_NAMES}
 ADMIN_HASH = os.environ.get("KRM_ADMIN_HASH", "").strip().lower()
 LOCKED_GUNS = [g.strip() for g in os.environ.get("KRM_LOCKED_GUNS", "kilo").split(",") if g.strip()]
 DEFAULT_GUN = "krm"
+# ---- points, coins, per-gun leaderboards
+LB_GUNS = [g.strip() for g in os.environ.get("KRM_LB_GUNS", "krm,kilo,dlq33").split(",") if g.strip()]
+PTS_KILL = 100             # every kill
+PTS_HEADSHOT = 20          # extra for a headshot (100 + 20)
+LONG_MIN_DIST = 20.0       # metres: from here a kill gets a long range bonus ...
+LONG_MAX_DIST = 60.0       # ... that grows to the maximum at this distance
+LONG_BONUS_MIN = 5
+LONG_BONUS_MAX = 24
+COIN_DIV = 100             # coins     = match points / 100
+LB_DIV = 75                # lb points = a gun's match points / 75 (rounded)
+TAG_TOP = 10               # a player in the top 10 of a gun's leaderboard gets a tag next to the name
+HIT_MEMORY = 8.0           # seconds a hit counts as "the hit that killed"
+KILL_LIMIT_MIN = 1
+KILL_LIMIT_MAX = 50
+
+
+def kill_points(headshot, dist):
+    """-> (points of one kill, long range bonus part)"""
+    pts = PTS_KILL + (PTS_HEADSHOT if headshot else 0)
+    far = 0
+    if dist >= LONG_MIN_DIST:
+        f = min(1.0, (dist - LONG_MIN_DIST) / (LONG_MAX_DIST - LONG_MIN_DIST))
+        far = LONG_BONUS_MIN + int(round(f * (LONG_BONUS_MAX - LONG_BONUS_MIN)))
+    return pts + far, far
+# PERMANENT gifts. Render's free disk is wiped on every restart / sleep / deploy, so guns given in-game with
+# the admin panel can vanish. Anything listed here survives, because environment variables are kept:
+#   KRM_GIFTS = "alice:kilo,bob:kilo"      (username:gun, comma separated)
+PERM_GIFTS = {}
+for _e in os.environ.get("KRM_GIFTS", "").split(","):
+    if ":" in _e:
+        _u, _g = _e.split(":", 1)
+        if _u.strip() and _g.strip():
+            PERM_GIFTS.setdefault(_u.strip().lower(), set()).add(_g.strip())
 GUN_RX = re.compile(r"^[a-z0-9_]{1,24}$")
 ANN_MAX_LEN = 100
 ANN_GAP = 2.0              # seconds between global messages
@@ -159,20 +202,249 @@ def clean_text(s, limit):
 
 
 # ------------------------------------------------------------------ accounts
+class DBError(Exception):
+    pass
+
+
 class Accounts:
-    """username -> {salt, key}. The game sends sha256(password); we add a
-    per-user salt and PBKDF2 on top."""
+    """username -> {name, salt, key, cfg, guns, gun}. The game sends sha256(password); we add a
+    per-user salt and PBKDF2 on top.
+
+    Two storage modes:
+      * file mode (default): every account lives in memory and in one JSON file.
+      * database mode (UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN set): ONE database key per
+        account ("krm:u:<lowercase name>"). Accounts are loaded when the player logs in, kept in memory
+        while they are online, written back in the background and dropped from memory on logout, so it
+        scales to millions of accounts and only the accounts that changed are ever written."""
+
+    PFX = "krm:u:"
+    MARK = "krm:imported"
+    SHARDS_KEY = "krm:shards"
+    WARM_MAX = 256
 
     def __init__(self, path):
         self.path = path
-        self.data = {}
-        self.dirty = False
+        self.cache = {}                  # lowercase name -> record
+        self.dirty = set()               # lowercase names changed since the last flush
+        self.keep = lambda low: False    # set by the Server: is this player online?
+        self.shards = []                 # [(url, token), ...]
+        for i in range(1, 6):
+            suf = "" if i == 1 else "_%d" % i
+            u = os.environ.get("UPSTASH_REDIS_REST_URL" + suf, "").strip().rstrip("/")
+            t = os.environ.get("UPSTASH_REDIS_REST_TOKEN" + suf, "").strip()
+            if u and t:
+                self.shards.append((u, t))
+        self.db_on = bool(self.shards)
+        self._plock = threading.Lock()
+        self._pend = {}                  # db key -> json text not yet confirmed written
+        self._pthread = None
+        self._warm = deque()
         if os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
-                    self.data = json.load(f)
-            except (OSError, ValueError):
+                    local = json.load(f)
+                for k, rec in local.items():
+                    if isinstance(rec, dict):
+                        rec["name"] = k
+                        self.cache[k.lower()] = rec
+            except (OSError, ValueError, AttributeError):
                 log.warning("could not read %s, starting empty", path)
+        if self.db_on:
+            self._start_db()
+
+    # ---- database access (Upstash Redis over HTTPS, no packages needed)
+    def _shard_of(self, low):
+        """Which database holds this (lowercase) username. crc32 is stable between runs."""
+        return zlib.crc32(low.encode()) % len(self.shards)
+
+    def _http(self, sh, path, body):
+        url, token = self.shards[sh]
+        req = urllib.request.Request(
+            url + path, data=json.dumps(body).encode(), method="POST",
+            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read().decode())
+
+    def _db_cmd(self, sh, *cmd):
+        out = self._http(sh, "", list(cmd))
+        if isinstance(out, dict) and out.get("error"):
+            raise ValueError(str(out["error"]))
+        return out.get("result")
+
+    def _db_pipeline(self, sh, cmds):
+        for i in range(0, len(cmds), 200):
+            out = self._http(sh, "/pipeline", cmds[i:i + 200])
+            for o in out:
+                if isinstance(o, dict) and o.get("error"):
+                    raise ValueError(str(o["error"]))
+
+    def _start_db(self):
+        n = len(self.shards)
+        last = None
+        for _ in range(4):
+            try:
+                for sh in range(n):
+                    self._db_cmd(sh, "PING")
+                last = None
+                break
+            except Exception as e:             # noqa: BLE001
+                last = e
+                time.sleep(1.5)
+        if last is not None:
+            # never risk the real data: fall back to the local file and do not write to the database
+            log.error("database unreachable (%s) - running from the local file only", last)
+            self.db_on = False
+            return
+        try:
+            # the number of databases decides where every account lives, so it must never change
+            stored = self._db_cmd(0, "GET", self.SHARDS_KEY)
+            if stored is None:
+                self._db_cmd(0, "SET", self.SHARDS_KEY, str(n), "NX")
+            elif int(stored) != n:
+                log.error("this deployment was set up with %s database(s) but %d are configured now - "
+                          "refusing to use the database (it would look in the wrong place). "
+                          "Set the same number of databases as before.", stored, n)
+                self.db_on = False
+                return
+        except Exception as e:                 # noqa: BLE001
+            log.error("database check failed (%s) - running from the local file only", e)
+            self.db_on = False
+            return
+        try:
+            if self.cache and not self._db_cmd(0, "GET", self.MARK):
+                log.info("importing %d local accounts into the database (existing ones are kept)", len(self.cache))
+                groups = {}
+                for low, rec in self.cache.items():
+                    groups.setdefault(self._shard_of(low), []).append(["SET", self.PFX + low, json.dumps(rec), "NX"])
+                for sh, cmds in groups.items():
+                    self._db_pipeline(sh, cmds)
+                self._db_cmd(0, "SET", self.MARK, "1")
+        except Exception as e:                 # noqa: BLE001
+            log.error("import into the database failed (%s)", e)
+        self.cache.clear()                     # from now on accounts are loaded on demand
+        log.info("database mode: one key per account, %d database(s)", n)
+
+    def _queue(self, low):
+        rec = self.cache.get(low)
+        if rec is None:
+            return
+        with self._plock:
+            self._pend[self.PFX + low] = json.dumps(rec)
+            if self._pthread is None:
+                self._pthread = threading.Thread(target=self._worker, daemon=True)
+                self._pthread.start()
+
+    def _worker(self):
+        while True:
+            with self._plock:
+                items = dict(self._pend)
+                if not items:
+                    self._pthread = None
+                    return
+            groups = {}
+            for k, v in items.items():
+                groups.setdefault(self._shard_of(k[len(self.PFX):]), []).append((k, v))
+            failed = False
+            for sh, kv in groups.items():
+                try:
+                    self._db_pipeline(sh, [["SET", k, v] for k, v in kv])
+                except Exception as e:         # noqa: BLE001
+                    log.warning("database %d save failed (%s) - will retry", sh + 1, e)
+                    failed = True
+                    continue
+                with self._plock:
+                    for k, v in kv:
+                        if self._pend.get(k) == v:
+                            del self._pend[k]
+            if failed:
+                time.sleep(5.0)
+
+    def wait_db(self):
+        t = self._pthread
+        if t is not None:
+            t.join(timeout=15)
+
+    # ---- records
+    def _get(self, name, block=True):
+        """The record of a user or None. block=False never touches the database (event-loop safe)."""
+        low = str(name).lower()
+        rec = self.cache.get(low)
+        if rec is not None or not self.db_on or not block:
+            return rec
+        key = self.PFX + low
+        with self._plock:
+            txt = self._pend.get(key)
+        if txt is None:
+            try:
+                txt = self._db_cmd(self._shard_of(low), "GET", key)
+            except Exception as e:             # noqa: BLE001
+                raise DBError(str(e))
+        if txt is None:
+            return None
+        return self.cache.setdefault(low, json.loads(txt))
+
+    def adopt(self, rec):
+        self.cache.setdefault(rec["name"].lower(), rec)
+
+    def release(self, name):
+        """Player logged out: write pending changes and free the memory (database mode)."""
+        if not self.db_on:
+            return
+        low = str(name).lower()
+        if low in self.dirty:
+            self.dirty.discard(low)
+            self._queue(low)
+        self.cache.pop(low, None)
+
+    def warm(self, name):
+        """Load a (possibly offline) user into memory, from a worker thread, before a sync handler needs it."""
+        if not self.db_on or not NAME_RX.match(str(name)):
+            return
+        low = str(name).lower()
+        if low in self.cache:
+            return
+        try:
+            rec = self._get(name)
+        except DBError:
+            return
+        if rec is None:
+            return
+        self._warm.append(low)
+        while len(self._warm) > self.WARM_MAX:
+            old = self._warm.popleft()
+            if not self.keep(old) and old not in self.dirty:
+                self.cache.pop(old, None)
+
+    # ---- saving
+    def _mark(self, low, now):
+        if now:
+            if self.db_on:
+                self._queue(low)
+            else:
+                self._save()
+        else:
+            self.dirty.add(low)
+
+    def flush(self):
+        if not self.dirty:
+            return
+        if self.db_on:
+            for low in list(self.dirty):
+                self.dirty.discard(low)
+                self._queue(low)
+        else:
+            self.dirty.clear()
+            self._save()
+
+    def _save(self):
+        try:
+            d = os.path.dirname(os.path.abspath(self.path))
+            fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({r["name"]: r for r in list(self.cache.values())}, f)
+            os.replace(tmp, self.path)
+        except OSError as e:
+            log.warning("could not save accounts: %s", e)
 
     @staticmethod
     def _key(client_hash, salt):
@@ -180,79 +452,126 @@ class Accounts:
             "sha256", client_hash.lower().encode(), bytes.fromhex(salt), 50_000
         ).hex()
 
-    def save_soon(self):
-        self.dirty = True
+    # ---- coins + per-gun leaderboards (sorted sets "krm:lb:<gun>" in database 1)
+    LB_PFX = "krm:lb:"
 
-    def flush(self):
-        if self.dirty:
-            self._save()
+    def stats(self, name):
+        r = self._get(name, block=False) or {}
+        return int(r.get("coin_pts", 0)), dict(r.get("lb", {}))
 
-    def _save(self):
-        self.dirty = False
+    def payout(self, name, pts, gun_pts):
+        """Add a finished match: coins = pts / 100, every gun gets its own points / 75 (rounded)."""
+        rec = self._get(name)
+        if rec is None:
+            raise DBError("no account")
+        lb = rec.setdefault("lb", {})
+        before, gains = {}, {}
+        for g, gp in gun_pts.items():
+            before[g] = int(lb.get(g, 0))
+            gains[g] = int(gp / LB_DIV + 0.5)
+            lb[g] = before[g] + gains[g]
+        rec["coin_pts"] = int(rec.get("coin_pts", 0)) + int(pts)
+        self._mark(rec["name"].lower(), True)
+        if self.db_on:
+            for g in gains:
+                try:
+                    self._db_cmd(0, "ZADD", self.LB_PFX + g, lb[g], rec["name"])
+                except Exception as e:         # noqa: BLE001
+                    log.warning("leaderboard update failed (%s)", e)
+        return {"gains": gains, "before": before, "after": {g: lb[g] for g in gains}, "coin_pts": int(rec["coin_pts"])}
+
+    def lb_top(self, g, n=10):
+        if self.db_on:
+            raw = self._db_cmd(0, "ZREVRANGE", self.LB_PFX + g, 0, n - 1, "WITHSCORES") or []
+            return [[raw[i], int(float(raw[i + 1]))] for i in range(0, len(raw) - 1, 2)]
+        rows = sorted(((r["name"], int(r.get("lb", {}).get(g, 0))) for r in list(self.cache.values())), key=lambda x: -x[1])
+        return [[a, b] for a, b in rows if b > 0][:n]
+
+    def lb_rank(self, name, g):
+        """-> (rank 1.., points) or (0, 0)"""
+        rec = self._get(name)
+        score = int((rec or {}).get("lb", {}).get(g, 0))
+        if rec is None or score <= 0:
+            return 0, 0
+        if self.db_on:
+            r = self._db_cmd(0, "ZREVRANK", self.LB_PFX + g, rec["name"])
+            return (int(r) + 1 if r is not None else 0), score
+        better = sum(1 for x in list(self.cache.values()) if int(x.get("lb", {}).get(g, 0)) > score)
+        return better + 1, score
+
+    def lb_tag(self, name):
+        """The best leaderboard spot of a player as "gun:rank" (only the top 10), else empty."""
         try:
-            d = os.path.dirname(os.path.abspath(self.path))
-            fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(self.data, f)
-            os.replace(tmp, self.path)
-        except OSError as e:
-            log.warning("could not save accounts: %s", e)
+            rec = self._get(name)
+            best = None
+            for g in LB_GUNS:
+                if int((rec or {}).get("lb", {}).get(g, 0)) <= 0:
+                    continue
+                r, _ = self.lb_rank(name, g)
+                if 0 < r <= TAG_TOP and (best is None or r < best[1]):
+                    best = (g, r)
+            return "%s:%d" % best if best else ""
+        except Exception:                      # noqa: BLE001
+            return ""
 
+    # ---- accounts API
     def exists(self, name):
-        low = name.lower()
-        return any(k.lower() == low for k in self.data)
+        return self._get(name) is not None
 
     def _find(self, name):
-        low = name.lower()
-        for k in self.data:
-            if k.lower() == low:
-                return k
-        return None
+        rec = self._get(name, block=False)
+        return rec["name"] if rec else None
 
     def register(self, name, client_hash):
-        if self.exists(name):
+        low = name.lower()
+        if self._get(name) is not None:
             return False
         salt = secrets.token_hex(16)
-        self.data[name] = {"salt": salt, "key": self._key(client_hash, salt),
-                           "created": int(time.time())}
+        rec = {"name": name, "salt": salt, "key": self._key(client_hash, salt), "created": int(time.time())}
+        if self.db_on:
+            try:
+                res = self._db_cmd(self._shard_of(low), "SET", self.PFX + low, json.dumps(rec), "NX")   # atomic: first one wins
+            except Exception as e:             # noqa: BLE001
+                raise DBError(str(e))
+            if res != "OK":
+                return False
+            self.cache[low] = rec
+            return True
+        self.cache[low] = rec
         self._save()
         return True
 
     def force(self, name, client_hash):
         """(Re)create an account with exactly this password (used for the admin password in KRM_ADMIN_HASH)."""
-        k = self._find(name) or name
-        rec = self.data.get(k, {"created": int(time.time())})
+        rec = self._get(name)
+        if rec is None:
+            rec = {"name": name, "created": int(time.time())}
         salt = secrets.token_hex(16)
         rec["salt"] = salt
         rec["key"] = self._key(client_hash, salt)
-        self.data[k] = rec
-        self._save()
-        return k
+        self.cache[rec["name"].lower()] = rec
+        self._mark(rec["name"].lower(), True)
+        return rec["name"]
 
     def profile(self, name):
         """-> (settings dict, granted locked guns, equipped gun)"""
-        k = self._find(name)
-        r = self.data.get(k, {}) if k else {}
+        r = self._get(name, block=False) or {}
         return dict(r.get("cfg", {})), list(r.get("guns", [])), str(r.get("gun", DEFAULT_GUN))
 
     def update(self, name, now=False, **fields):
-        k = self._find(name)
-        if k is None:
+        rec = self._get(name, block=False)
+        if rec is None:
             return False
-        self.data[k].update(fields)
-        if now:
-            self._save()
-        else:
-            self.save_soon()
+        rec.update(fields)
+        self._mark(rec["name"].lower(), now)
         return True
 
     def check(self, name, client_hash):
-        k = self._find(name)
-        if k is None:
+        rec = self._get(name)
+        if rec is None:
             return None
-        rec = self.data[k]
         ok = hmac.compare_digest(rec["key"], self._key(client_hash, rec["salt"]))
-        return k if ok else None
+        return rec["name"] if ok else None
 
 
 # ------------------------------------------------------------------ transport
@@ -374,6 +693,11 @@ class Client:
         self.last_chat = 0.0
         self.last_invite = 0.0
         self.last_ann = 0.0
+        self.last_lb = 0.0
+        self.tag = ""              # "gun:rank" when in the top of a gun's leaderboard
+        self.gun = DEFAULT_GUN     # gun in hand (from its state packets)
+        self.pos = None            # last known position
+        self.last_hit = None       # the hit that is about to kill this player
 
     def send(self, obj):
         self.t.send(json.dumps(obj, separators=(",", ":")))
@@ -394,6 +718,17 @@ class Room:
         self.max_players = MODES[mode]
         self.seed = random.randint(1, 999999)
         self.members = {}          # id -> Client
+        self.stats = {}            # id -> {"name", "k", "pts", "guns": {gun: points}} of the running match
+        self.limit = 20
+        self.started = False
+        self.over = False
+
+    def stat(self, c):
+        st = self.stats.get(c.id)
+        if st is None:
+            st = {"name": c.name, "k": 0, "pts": 0, "guns": {}}
+            self.stats[c.id] = st
+        return st
 
     def broadcast(self, obj, except_id=None):
         for cid, c in self.members.items():
@@ -404,12 +739,14 @@ class Room:
 class Server:
     def __init__(self, accounts, auto_create):
         self.accounts = accounts
+        self.accounts.keep = lambda low: low in self.online
         self.auto_create = auto_create
         self.rooms = {}
         self.online = {}           # lowercase username -> Client
         self.next_id = 1
         self.history = deque(maxlen=CHAT_HISTORY)
         self.pending = {}          # lowercase username -> [(ts, msg)]
+        self._lb_cache = {}        # gun -> (time, top list)
 
     def new_code(self):
         while True:
@@ -423,12 +760,38 @@ class Server:
             return
         c.room = None
         room.members.pop(c.id, None)
+        st = room.stats.pop(c.id, None)
+        if st is not None and st["pts"] > 0 and not room.over:
+            self.spawn(self.payout_async([(c, st)], None))      # leaving does not forfeit what you earned
         room.broadcast({"t": "left", "id": c.id})
         if not room.members:
             self.rooms.pop(room.code, None)
             log.info("room %s closed", room.code)
 
-    def handle_auth(self, c, m):
+    def auth_check(self, name, h, reg):
+        """Runs in a worker thread because it may talk to the database. -> (canonical name, None) or (None, error)."""
+        try:
+            is_adm = name.lower() in ADMIN_SET
+            if reg:
+                if not self.accounts.register(name, h):
+                    return None, "That username is taken"
+                log.info("registered %s", name)
+                return name, None
+            canon = self.accounts.check(name, h)
+            if canon is None and is_adm and ADMIN_HASH:
+                canon = self.accounts.force(name, h)      # admin password = KRM_ADMIN_HASH
+            if canon is None and self.auto_create and not self.accounts.exists(name):
+                if self.accounts.register(name, h):
+                    canon = name
+                    log.info("auto-created %s", name)
+            if canon is None:
+                return None, "Wrong username or password"
+            return canon, None
+        except DBError as e:
+            log.warning("database error during login: %s", e)
+            return None, "Server busy, try again in a moment"
+
+    async def auth_async(self, c, m):
         name = str(m.get("u", "")).strip()
         h = str(m.get("h", ""))
         reg = bool(m.get("reg", False))
@@ -439,27 +802,33 @@ class Server:
         is_adm = name.lower() in ADMIN_SET
         if is_adm and ADMIN_HASH and h.lower() != ADMIN_HASH:
             return c.send({"t": "auth", "ok": False, "err": "Wrong username or password"})
-        if reg:
-            if not self.accounts.register(name, h):
-                return c.send({"t": "auth", "ok": False, "err": "That username is taken"})
-            canon = name
-            log.info("registered %s", name)
-        else:
-            canon = self.accounts.check(name, h)
-            if canon is None and is_adm and ADMIN_HASH:
-                canon = self.accounts.force(name, h)      # admin password = KRM_ADMIN_HASH
-            if canon is None:
-                if self.auto_create and not self.accounts.exists(name):
-                    self.accounts.register(name, h)
-                    canon = name
-                    log.info("auto-created %s", name)
-                else:
-                    return c.send({"t": "auth", "ok": False, "err": "Wrong username or password"})
+        loop = asyncio.get_running_loop()
+        canon, err = await loop.run_in_executor(None, self.auth_check, name, h, reg)
+        if c.authed:
+            return
+        if err:
+            return c.send({"t": "auth", "ok": False, "err": err})
+        c.tag = await loop.run_in_executor(None, self.accounts.lb_tag, canon)
+        if c.authed:
+            return
+        self.finish_login(c, canon)
+
+    async def warm_async(self, m):
+        """Before a handler looks up another (maybe offline) player, load that account off the event loop."""
+        to = str(m.get("to", "")).strip()
+        if self.accounts.db_on and to and to.lower() not in self.online:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, self.accounts.warm, to)
+
+    def finish_login(self, c, canon):
         old = self.online.get(canon.lower())
+        rec = self.accounts._get(canon, block=False)
         if old is not None and old is not c:
             old.send({"t": "err", "m": "Logged in from another place"})
             old.t.close()
             self.drop(old)
+        if rec is not None:
+            self.accounts.adopt(rec)          # drop(old) may have freed it from memory
         c.name = canon
         c.authed = True
         self.online[canon.lower()] = c
@@ -489,12 +858,13 @@ class Server:
                 return c.send({"t": "err", "m": "Room not found"})
             if len(room.members) >= room.max_players:
                 return c.send({"t": "err", "m": "Room is full"})
-        players = [{"id": o.id, "name": o.name} for o in room.members.values()]
+        players = [{"id": o.id, "name": o.name, "tag": o.tag} for o in room.members.values()]
+        stats = {str(i): {"k": st["k"], "p": st["pts"]} for i, st in room.stats.items()}
         room.members[c.id] = c
         c.room = room
         c.send({"t": "room", "code": room.code, "seed": room.seed,
-                "mode": room.mode, "you": c.id, "players": players})
-        room.broadcast({"t": "joined", "id": c.id, "name": c.name}, except_id=c.id)
+                "mode": room.mode, "you": c.id, "players": players, "stats": stats})
+        room.broadcast({"t": "joined", "id": c.id, "name": c.name, "tag": c.tag}, except_id=c.id)
 
     # ---- account data: settings, guns, admin
     def is_admin(self, name):
@@ -504,7 +874,7 @@ class Server:
         """Locked guns this player may use. Admins own all of them."""
         if self.is_admin(name):
             return list(LOCKED_GUNS)
-        guns = self.accounts.profile(name)[1]
+        guns = set(self.accounts.profile(name)[1]) | PERM_GIFTS.get(name.lower(), set())
         return [g for g in LOCKED_GUNS if g in guns]
 
     def can_use(self, name, gun):
@@ -515,7 +885,8 @@ class Server:
         if not self.can_use(c.name, gun):
             gun = DEFAULT_GUN
             self.accounts.update(c.name, gun=gun)
-        msg = {"t": "acct", "d": cfg, "gun": gun, "owned": self.owned(c.name),
+        cp, lbd = self.accounts.stats(c.name)
+        msg = {"t": "acct", "cp": cp, "lb": lbd, "tag": c.tag, "d": cfg, "gun": gun, "owned": self.owned(c.name),
                "locked": LOCKED_GUNS, "admin": self.is_admin(c.name), "admins": ADMIN_NAMES}
         if gift:
             msg["gift"] = gift
@@ -567,6 +938,8 @@ class Server:
             if target:
                 self.send_acct(target, gift=gun)
         else:
+            if gun in PERM_GIFTS.get(canon.lower(), set()):
+                c.send({"t": "info", "m": canon + " has " + gun.upper() + " from KRM_GIFTS - remove it there on Render to take it away"})
             guns = [g for g in guns if g != gun]
             fields = {"guns": guns}
             if cur == gun:
@@ -621,16 +994,16 @@ class Server:
         if now - c.last_chat < CHAT_MIN_GAP:
             return c.send({"t": "err", "m": "Slow down"})
         c.last_chat = now
-        entry = {"n": c.name, "m": text}
+        entry = {"n": c.name, "m": text, "tg": c.tag}
         self.history.append(entry)
-        out = {"t": "chat", "n": c.name, "m": text}
+        out = {"t": "chat", "n": c.name, "m": text, "tg": c.tag}
         for o in self.online.values():
             o.send(out)
 
     def handle_who(self, c, m):
         players = []
         for o in list(self.online.values())[:200]:
-            players.append({"n": o.name, "s": o.room.mode if o.room else "lobby"})
+            players.append({"n": o.name, "s": o.room.mode if o.room else "lobby", "tg": o.tag})
         c.send({"t": "who", "players": players})
 
     def handle_friend(self, c, m):
@@ -664,31 +1037,161 @@ class Server:
         target.send({"t": "inv", "from": c.name, "code": room.code, "mode": room.mode})
         c.send({"t": "info", "m": "Invite sent to " + canon})
 
+    def spawn(self, coro):
+        try:
+            asyncio.get_running_loop().create_task(coro)
+        except RuntimeError:
+            coro.close()
+
     def handle_game(self, c, m):
         room = c.room
         if room is None:
             return
         t = m["t"]
         m["from"] = c.id
-        if t == "hit":
+        if t == "s":
+            try:
+                c.pos = (float(m["x"]), float(m["y"]), float(m["z"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+            g = m.get("g")
+            if isinstance(g, str) and GUN_RX.match(g):
+                c.gun = g
+            room.broadcast(m, except_id=c.id)
+        elif t == "hit":
             try:
                 to = int(m.get("to", 0))
+                w = int(m.get("w", 0))
             except (TypeError, ValueError):
                 return
             target = room.members.get(to)
             if target is not None and target is not c:
+                dist = 0.0
+                if c.pos and target.pos:
+                    dist = math.dist(c.pos, target.pos)
+                target.last_hit = {"by": c.id, "t": time.monotonic(), "w": w, "hs": bool(m.get("hs", False)) and w == 0,
+                                   "g": c.gun if (w == 0 and c.gun in LB_GUNS) else "", "dist": dist}
                 target.send(m)
-        elif t in ("s", "shot", "kill", "rcfg", "rgo", "pick"):
+        elif t == "kill":
+            self.score_kill(c, room, m)
             room.broadcast(m, except_id=c.id)
+        elif t in ("rcfg", "rgo"):
+            try:
+                room.limit = max(KILL_LIMIT_MIN, min(KILL_LIMIT_MAX, int(m.get("limit", room.limit))))
+            except (TypeError, ValueError):
+                pass
+            if t == "rgo" and not room.started:       # a repeated "rgo" for a late joiner must not reset the scores
+                room.started = True
+                room.over = False
+                room.stats = {}
+            room.broadcast(m, except_id=c.id)
+        elif t == "pick":
+            room.broadcast(m, except_id=c.id)
+        elif t == "shot":
+            room.broadcast(m, except_id=c.id)
+
+    def score_kill(self, victim, room, m):
+        """The victim's game reports its death; the points come from the hit the server saw."""
+        lh, victim.last_hit = victim.last_hit, None
+        if room.over:
+            return
+        killer = None
+        w, hs, gun, dist = 0, False, "", 0.0
+        if lh is not None and time.monotonic() - lh["t"] <= HIT_MEMORY:
+            killer = room.members.get(lh["by"])
+            w, hs, gun, dist = lh["w"], lh["hs"], lh["g"], lh["dist"]
+        if killer is None:                              # the hit got lost: fall back to who the victim says
+            try:
+                killer = room.members.get(int(m.get("by", -1)))
+            except (TypeError, ValueError):
+                killer = None
+            if killer is not None:
+                gun = killer.gun if killer.gun in LB_GUNS else ""
+        if killer is None or killer is victim:
+            return
+        gain, far = kill_points(hs, dist if w == 0 else 0.0)
+        st = room.stat(killer)
+        st["k"] += 1
+        st["pts"] += gain
+        if gun:
+            st["guns"][gun] = st["guns"].get(gun, 0) + gain
+        room.broadcast({"t": "pts", "id": killer.id, "on": victim.id, "k": st["k"], "p": st["pts"],
+                        "gain": gain, "hs": hs, "far": far, "dist": round(dist, 1)})
+        if st["k"] >= room.limit:
+            self.finish_match(room)
+
+    def finish_match(self, room):
+        room.over = True
+        room.started = False
+        entries = []
+        board = []
+        for cid, st in sorted(room.stats.items(), key=lambda kv: -kv[1]["pts"]):
+            board.append({"id": cid, "n": st["name"], "k": st["k"], "p": st["pts"]})
+            member = room.members.get(cid)
+            if member is not None and st["pts"] > 0:
+                entries.append((member, st))
+        room.stats = {}
+        winner = board[0]["n"] if board else ""
+        self.spawn(self.payout_async(entries, {"board": board, "winner": winner}))
+
+    def payout_blocking(self, name, st):
+        res = self.accounts.payout(name, st["pts"], st["guns"])
+        res["tag"] = self.accounts.lb_tag(name)
+        return res
+
+    async def payout_async(self, entries, extra):
+        loop = asyncio.get_running_loop()
+        for c, st in entries:
+            try:
+                res = await loop.run_in_executor(None, self.payout_blocking, c.name, st)
+            except Exception as e:                      # noqa: BLE001
+                log.warning("payout for %s failed: %s", c.name, e)
+                continue
+            c.tag = res["tag"]
+            msg = {"t": "result", "pts": st["pts"], "k": st["k"], "cp": res["coin_pts"], "tag": c.tag,
+                   "guns": [{"g": g, "pts": gp, "before": res["before"][g], "gain": res["gains"][g], "after": res["after"][g]}
+                            for g, gp in st["guns"].items()]}
+            if extra:
+                msg.update(extra)
+            try:
+                c.send(msg)
+                if c.room is not None:
+                    c.room.broadcast({"t": "tag", "n": c.name, "tg": c.tag})
+            except Exception:                           # noqa: BLE001
+                pass
+            log.info("match paid %s: %d points, %d gun points", c.name, st["pts"], sum(res["gains"].values()))
+
+    def lb_blocking(self, name, g):
+        now = time.monotonic()
+        hit = self._lb_cache.get(g)
+        if hit is None or now - hit[0] > 20.0:
+            hit = (now, self.accounts.lb_top(g, 10))
+            self._lb_cache[g] = hit
+        rank, pts = self.accounts.lb_rank(name, g)
+        return hit[1], [rank, pts]
+
+    async def lb_async(self, c, m):
+        g = str(m.get("g", ""))
+        if g not in LB_GUNS:
+            g = LB_GUNS[0]
+        now = time.monotonic()
+        if now - c.last_lb < 0.8:
+            return
+        c.last_lb = now
+        loop = asyncio.get_running_loop()
+        try:
+            top, me = await loop.run_in_executor(None, self.lb_blocking, c.name, g)
+        except Exception as e:                          # noqa: BLE001
+            log.warning("leaderboard read failed: %s", e)
+            return c.send({"t": "err", "m": "Leaderboard unavailable right now"})
+        c.send({"t": "lb", "g": g, "top": top, "me": me, "guns": LB_GUNS})
 
     def dispatch(self, c, m):
         t = m.get("t")
         if not isinstance(t, str):
             return
         if not c.authed:
-            if t == "auth":
-                self.handle_auth(c, m)
-            return
+            return                                   # "auth" is handled in on_connect (it may wait for the database)
         if t in ("create", "join"):
             self.handle_room(c, m)
         elif t in ("s", "shot", "hit", "kill", "rcfg", "rgo", "pick"):
@@ -717,6 +1220,7 @@ class Server:
         self.leave_room(c)
         if c.authed and self.online.get(c.name.lower()) is c:
             del self.online[c.name.lower()]
+            self.accounts.release(c.name)
             log.info("logout %s", c.name)
         c.authed = False
 
@@ -757,7 +1261,15 @@ class Server:
                 except ValueError:
                     continue
                 if isinstance(m, dict):
-                    self.dispatch(c, m)
+                    mt = m.get("t")
+                    if not c.authed and mt == "auth":
+                        await self.auth_async(c, m)
+                    elif c.authed and mt == "lb":
+                        await self.lb_async(c, m)
+                    else:
+                        if c.authed and mt in ("freq", "facc", "fdel", "inv", "agive", "arevoke"):
+                            await self.warm_async(m)
+                        self.dispatch(c, m)
                     try:
                         await writer.drain()
                     except ConnectionError:
@@ -832,6 +1344,7 @@ async def main():
     finally:
         flusher.cancel()
         srv.accounts.flush()
+        srv.accounts.wait_db()
 
 
 if __name__ == "__main__":
@@ -839,3 +1352,4 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         pass
+     
