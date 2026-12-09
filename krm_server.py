@@ -697,7 +697,9 @@ class Client:
         self.tag = ""              # "gun:rank" when in the top of a gun's leaderboard
         self.gun = DEFAULT_GUN     # gun in hand (from its state packets)
         self.pos = None            # last known position
-        self.last_hit = None       # the hit that is about to kill this player
+        self.last_hit = None       # latest server-observed hit
+        self.hp = 100.0            # authoritative multiplayer health
+        self.last_damage_at = 0.0  # server-side regeneration clock
 
     def send(self, obj):
         self.t.send(json.dumps(obj, separators=(",", ":")))
@@ -731,9 +733,15 @@ class Room:
         return st
 
     def broadcast(self, obj, except_id=None):
+        # serialise + frame the message ONCE and hand the same bytes to everybody. It used to run json.dumps and
+        # build the websocket frame again for every receiver (7x per state packet in an 8 player room), which
+        # is a lot of wasted CPU on a small free host and makes every relayed message (hits, kills) wait longer.
+        data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        ws_bytes = ws_frame(1, data)
+        raw_bytes = data + b"\n"
         for cid, c in self.members.items():
             if cid != except_id:
-                c.send(obj)
+                c.t._write(ws_bytes if c.t.ws else raw_bytes)
 
 
 class Server:
@@ -1054,6 +1062,14 @@ class Server:
                 c.pos = (float(m["x"]), float(m["y"]), float(m["z"]))
             except (KeyError, TypeError, ValueError):
                 pass
+            # A player who has finished the local respawn timer clears flag 32.
+            try:
+                if c.hp <= 0.0 and (int(m.get("f", 0)) & 32) == 0:
+                    c.hp = 100.0
+                    c.last_damage_at = 0.0
+                    c.last_hit = None
+            except (TypeError, ValueError):
+                pass
             g = m.get("g")
             if isinstance(g, str) and GUN_RX.match(g):
                 c.gun = g
@@ -1062,19 +1078,42 @@ class Server:
             try:
                 to = int(m.get("to", 0))
                 w = int(m.get("w", 0))
+                damage = float(m.get("d", 0.0))
             except (TypeError, ValueError):
                 return
             target = room.members.get(to)
-            if target is not None and target is not c:
-                dist = 0.0
-                if c.pos and target.pos:
-                    dist = math.dist(c.pos, target.pos)
-                target.last_hit = {"by": c.id, "t": time.monotonic(), "w": w, "hs": bool(m.get("hs", False)) and w == 0,
-                                   "g": c.gun if (w == 0 and c.gun in LB_GUNS) else "", "dist": dist}
-                target.send(m)
+            if target is None or target is c or not room.started or room.over:
+                return
+            if not math.isfinite(damage) or damage <= 0.0:
+                return
+            # Bound malformed damage packets while allowing legitimate multi-pellet shotgun hits.
+            damage = min(damage, 200.0 if w == 0 else 100.0)
+            now = time.monotonic()
+            if target.last_damage_at > 0.0:
+                regen = max(0.0, now - target.last_damage_at - 5.0) * 25.0
+                target.hp = min(100.0, target.hp + regen)
+            dist = 0.0
+            if c.pos and target.pos:
+                dist = math.dist(c.pos, target.pos)
+            target.hp = max(0.0, target.hp - damage)
+            target.last_damage_at = now
+            target.last_hit = {"by": c.id, "t": now, "w": w, "hs": bool(m.get("hs", False)) and w == 0,
+                               "g": c.gun if (w == 0 and c.gun in LB_GUNS) else "", "dist": dist}
+            hit_msg = dict(m)
+            hit_msg["hp"] = round(target.hp, 2)
+            target.send(hit_msg)
+            if target.hp <= 0.0:
+                killer_id = self.score_kill(target, room, {})
+                kill_msg = {"t": "kill", "by": killer_id if killer_id is not None else c.id,
+                            "on": target.id, "w": w, "g": target.gun if target.gun in LB_GUNS else "",
+                            "did": "%d_%d" % (target.id, time.time_ns()),
+                            "px": round(target.pos[0], 2) if target.pos else 0.0,
+                            "py": round(target.pos[1], 2) if target.pos else 0.0,
+                            "pz": round(target.pos[2], 2) if target.pos else 0.0}
+                room.broadcast(kill_msg)
         elif t == "kill":
-            self.score_kill(c, room, m)
-            room.broadcast(m, except_id=c.id)
+            # Online clients may not declare kills; only server-side lethal damage does that.
+            return
         elif t in ("rcfg", "rgo"):
             try:
                 room.limit = max(KILL_LIMIT_MIN, min(KILL_LIMIT_MAX, int(m.get("limit", room.limit))))
@@ -1084,17 +1123,26 @@ class Server:
                 room.started = True
                 room.over = False
                 room.stats = {}
+                now = time.monotonic()
+                for member in room.members.values():
+                    member.hp = 100.0
+                    member.last_damage_at = 0.0
+                    member.last_hit = None
             room.broadcast(m, except_id=c.id)
+        elif t == "respawn":
+            c.hp = 100.0
+            c.last_damage_at = 0.0
+            c.last_hit = None
         elif t == "pick":
             room.broadcast(m, except_id=c.id)
         elif t == "shot":
             room.broadcast(m, except_id=c.id)
 
     def score_kill(self, victim, room, m):
-        """The victim's game reports its death; the points come from the hit the server saw."""
+        """Award a kill from the server's latest validated damage event."""
         lh, victim.last_hit = victim.last_hit, None
         if room.over:
-            return
+            return None
         killer = None
         w, hs, gun, dist = 0, False, "", 0.0
         if lh is not None and time.monotonic() - lh["t"] <= HIT_MEMORY:
@@ -1108,7 +1156,7 @@ class Server:
             if killer is not None:
                 gun = killer.gun if killer.gun in LB_GUNS else ""
         if killer is None or killer is victim:
-            return
+            return None
         gain, far = kill_points(hs, dist if w == 0 else 0.0)
         st = room.stat(killer)
         st["k"] += 1
@@ -1119,6 +1167,7 @@ class Server:
                         "gain": gain, "hs": hs, "far": far, "dist": round(dist, 1)})
         if st["k"] >= room.limit:
             self.finish_match(room)
+        return killer.id
 
     def finish_match(self, room):
         room.over = True
@@ -1194,7 +1243,7 @@ class Server:
             return                                   # "auth" is handled in on_connect (it may wait for the database)
         if t in ("create", "join"):
             self.handle_room(c, m)
-        elif t in ("s", "shot", "hit", "kill", "rcfg", "rgo", "pick"):
+        elif t in ("s", "shot", "hit", "kill", "rcfg", "rgo", "pick", "respawn"):
             self.handle_game(c, m)
         elif t == "leave":
             self.leave_room(c)
