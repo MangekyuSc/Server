@@ -47,7 +47,16 @@ Protocol (JSON objects):
     {"t":"agive","to":name,"g":gun}           ADMIN: give a locked gun to a player
     {"t":"arevoke","to":name,"g":gun}         ADMIN: take a locked gun away again
     {"t":"aann","m":text}                     ADMIN: global message (chat command "/ann text" does the same)
+    {"t":"perks","p":[ids]}                  equipped perks (hardline / quick fix / fast recover count here)
+    {"t":"report","who":name,"cat":..,"msg":..}  player report, lands in the admins' mailbox
+    {"t":"mail_get"} {"t":"mail_claim","id":..}
+    {"t":"amail","to":name,"subject":..,"body":..,"coins":N}   ADMIN: mail + coin reward
+    {"t":"draw","own":[..],"spent":N,"got":{}}  event draw progress
+    {"t":"mylook","av":N,"ab":id,"cb":id,"ks":id,"img":jpg base64}   my picture + borders
+    {"t":"looks","n":{name:version}}         ask for other players' looks  -> {"t":"look",...}
+    chat "/delpic name"                      ADMIN: remove a profile picture
   server -> client
+    {"t":"mailbox"|"mail_update","items":[..]}  {"t":"mail_claimed","cp":..,"m":..}
     {"t":"acct","d":{settings},"gun":id,"owned":[..],"locked":[..],"admin":bool,"admins":[names]}
                                              sent after every login and whenever the gun list changes
     {"t":"ann","n":admin,"m":text}           global message, shown at the top centre for everybody online
@@ -90,7 +99,8 @@ CHAT_HISTORY = 40
 INVITE_GAP = 1.5
 PENDING_MAX = 30           # queued friend notices per offline player
 PENDING_TTL = 7 * 86400
-MAX_LINE = 4096            # bytes per message
+MAX_LINE = 20000           # biggest message: a profile picture upload
+MAX_TEXT = 4096            # every other message
 AUTH_TIMEOUT = 20.0        # seconds to log in after connecting
 IDLE_TIMEOUT = 300.0       # drop clients that send nothing for this long
 MAX_MSGS_PER_SEC = 60
@@ -114,7 +124,7 @@ ADMIN_HASH = os.environ.get("KRM_ADMIN_HASH", "").strip().lower()
 LOCKED_GUNS = [g.strip() for g in os.environ.get("KRM_LOCKED_GUNS", "kilo").split(",") if g.strip()]
 DEFAULT_GUN = "krm"
 # ---- points, coins, per-gun leaderboards
-LB_GUNS = [g.strip() for g in os.environ.get("KRM_LB_GUNS", "krm,kilo,dlq33").split(",") if g.strip()]
+LB_GUNS = [g.strip() for g in os.environ.get("KRM_LB_GUNS", "krm,kilo,dlq33,ebr,ice").split(",") if g.strip()]
 PTS_KILL = 100             # every kill
 PTS_HEADSHOT = 20          # extra for a headshot (100 + 20)
 LONG_MIN_DIST = 20.0       # metres: from here a kill gets a long range bonus ...
@@ -157,7 +167,35 @@ CFG_FLOATS = {"sens": (0.1, 6.0), "ads_mult": (0.1, 3.0), "gyro_sens": (0.05, 10
               "fire_ads_swipe_sens": (0.1, 6.0)}
 CFG_BOOLS = ("inv_y", "gyro_inv_x", "gyro_inv_y", "gyro_swap", "joy_fixed", "dmg_text",
              "tp_view", "hold_ads", "fire_ads")
-CFG_ELEMS = ("joy", "fire", "fire2", "jump", "ads", "crouch", "reload", "knife")
+CFG_ELEMS = ("joy", "fire", "fire2", "jump", "ads", "crouch", "reload", "knife", "inspect")
+# every gun id in main.gd (dropped guns); LB_GUNS is only the ones with a leaderboard
+GUN_IDS = ("krm", "kilo", "dlq33", "ebr", "ice")
+# ---- perks + regeneration (same numbers as main.gd)
+PERK_IDS = ("gungho", "quickfix", "fastrecover", "martyrdom", "hardline", "slidestab", "pinpoint",
+            "tracker", "lightweight")
+PERK_SLOTS = 3
+HARDLINE_MULT = 1.25
+REGEN_DELAY = 10.0
+REGEN_TICK = 0.5
+REGEN_AMT = 25.0
+REGEN_AMT_FAST = 33.75
+DEAD_MIN = 1.5             # a state packet cannot revive a player sooner than this after death
+# ---- profile look (picture + borders) and event draw
+PIC_MAX = 10240            # a stored picture is never bigger than 10 KB
+BORDER_IDS = ("none", "red", "cyan", "gold", "el_all", "el_water", "el_wind", "el_fire", "galaxy", "comet",
+              "cypher", "yoru", "star", "viper", "sun")
+KILL_IDS = ("white", "red", "cyan", "gold")
+FREE_IDS = ("none", "red", "white")
+DRAW_KEYS = tuple("avatar_border:" + x for x in ("galaxy", "comet", "star", "yoru", "viper", "cypher")) + \
+    tuple("melee:" + x for x in ("karambit", "bluestar", "ayakashi"))
+DRAW_EVENTS = ("cosmic", "valorant")
+# ---- mailbox + reports
+MAIL_MAX = 20
+MAIL_SUBJECT_LEN = 80
+MAIL_BODY_LEN = 500
+MAIL_COINS_MAX = 100_000_000
+REPORT_GAP = 15.0
+REPORT_CATS = ("18+ PROFILE PIC", "CHEATING", "ABUSIVE CHAT", "OTHER")
 
 log = logging.getLogger("krm")
 
@@ -699,7 +737,24 @@ class Client:
         self.pos = None            # last known position
         self.last_hit = None       # latest server-observed hit
         self.hp = 100.0            # authoritative multiplayer health
-        self.last_damage_at = 0.0  # server-side regeneration clock
+        self.regen_at = 0.0        # when the next regeneration starts (0 = not hurt)
+        self.dead_at = 0.0
+        self.perks = []
+        self.last_report = 0.0
+
+    def heal(self, now):
+        """Apply the regeneration the game has done since the last check."""
+        if self.regen_at <= 0.0 or self.hp <= 0.0 or now < self.regen_at:
+            return
+        ticks = int((now - self.regen_at) / REGEN_TICK)
+        amt = REGEN_AMT_FAST if "fastrecover" in self.perks else REGEN_AMT
+        self.hp = min(100.0, self.hp + ticks * amt)
+        self.regen_at += ticks * REGEN_TICK
+
+    def revive(self):
+        self.hp = 100.0
+        self.regen_at = 0.0
+        self.last_hit = None
 
     def send(self, obj):
         self.t.send(json.dumps(obj, separators=(",", ":")))
@@ -888,7 +943,7 @@ class Server:
     def can_use(self, name, gun):
         return bool(GUN_RX.match(gun)) and (gun not in LOCKED_GUNS or gun in self.owned(name))
 
-    def send_acct(self, c, gift=None, revoked=None):
+    def send_acct(self, c, gift=None, revoked=None, picgone=False):
         cfg, _, gun = self.accounts.profile(c.name)
         if not self.can_use(c.name, gun):
             gun = DEFAULT_GUN
@@ -896,6 +951,10 @@ class Server:
         cp, lbd = self.accounts.stats(c.name)
         msg = {"t": "acct", "cp": cp, "lb": lbd, "tag": c.tag, "d": cfg, "gun": gun, "owned": self.owned(c.name),
                "locked": LOCKED_GUNS, "admin": self.is_admin(c.name), "admins": ADMIN_NAMES}
+        msg["look"] = self.look_of(c.name)
+        msg["cos"] = self.cos_of(c.name)
+        if picgone:
+            msg["picgone"] = True
         if gift:
             msg["gift"] = gift
         if revoked:
@@ -927,6 +986,8 @@ class Server:
             return c.send({"t": "err", "m": "Admins only"})
         if t == "aann":
             return self.announce(c, m.get("m", ""))
+        if t == "amail":
+            return self.handle_admin_mail(c, m)
         gun = str(m.get("g", LOCKED_GUNS[0] if LOCKED_GUNS else ""))
         if gun not in LOCKED_GUNS:
             return c.send({"t": "err", "m": "That gun is not locked"})
@@ -957,6 +1018,173 @@ class Server:
             log.info("admin %s took %s from %s", c.name, gun, canon)
             if target:
                 self.send_acct(target, revoked=gun)
+
+    # ---- perks
+    def handle_perks(self, c, m):
+        p = m.get("p")
+        if not isinstance(p, list):
+            return
+        c.heal(time.monotonic())
+        c.perks = list(dict.fromkeys(x for x in p if isinstance(x, str) and x in PERK_IDS))[:PERK_SLOTS]
+
+    # ---- mailbox (stored on the account, "coins" is kept x100 like coin_pts)
+    def mail_of(self, name):
+        rec = self.accounts._get(name, block=False) or {}
+        return [dict(x) for x in rec.get("mail", [])]
+
+    def add_mail(self, name, sender, subject, body, coins=0):
+        """The account must already be loaded (online, or warmed). -> True if stored."""
+        items = self.mail_of(name)
+        items.insert(0, {"id": secrets.token_hex(8), "from": sender, "subject": subject, "body": body,
+                         "coins": coins, "claimed": False})
+        while len(items) > MAIL_MAX:
+            # drop the oldest mail that has no unclaimed reward
+            for i in range(len(items) - 1, 0, -1):
+                if items[i]["claimed"] or items[i]["coins"] <= 0:
+                    del items[i]
+                    break
+            else:
+                return False            # box is full of unclaimed rewards
+        if not self.accounts.update(name, now=True, mail=items):
+            return False
+        target = self.online.get(name.lower())
+        if target is not None:
+            target.send({"t": "info", "m": "You have new mail"})
+            target.send({"t": "mail_update", "items": items})
+        return True
+
+    def handle_mail_get(self, c, m):
+        c.send({"t": "mailbox", "items": self.mail_of(c.name)})
+
+    def handle_mail_claim(self, c, m):
+        mid = str(m.get("id", ""))
+        items = self.mail_of(c.name)
+        for x in items:
+            if x["id"] == mid and not x["claimed"] and x["coins"] > 0:
+                x["claimed"] = True
+                total = self.accounts.stats(c.name)[0] + x["coins"]
+                self.accounts.update(c.name, now=True, mail=items, coin_pts=total)
+                return c.send({"t": "mail_claimed", "cp": total, "m": "Reward claimed!"})
+        c.send({"t": "err", "m": "That reward is not available"})
+
+    def handle_admin_mail(self, c, m):
+        canon, _ = self.find_user(m.get("to", ""))
+        if canon is None:
+            return c.send({"t": "err", "m": "Player not found"})
+        subject = clean_text(m.get("subject", ""), MAIL_SUBJECT_LEN)
+        body = str(m.get("body", "")).strip()[:MAIL_BODY_LEN]
+        body = "".join(ch for ch in body if ch.isprintable() or ch == "\n")
+        coins = m.get("coins", 0)
+        if not subject or not body:
+            return c.send({"t": "err", "m": "Enter both a subject and a message"})
+        if not _num(coins) or not 0 <= coins <= MAIL_COINS_MAX:
+            return c.send({"t": "err", "m": "Bad coin amount"})
+        if not self.add_mail(canon, "Game Administration", subject, body, int(coins) * 100):
+            return c.send({"t": "err", "m": canon + "'s mailbox is full"})
+        c.send({"t": "info", "m": "Mail sent to " + canon})
+        log.info("admin %s mailed %s (%d coins)", c.name, canon, int(coins))
+
+    # ---- player reports: logged and delivered to every admin's mailbox
+    async def report_async(self, c, m):
+        now = time.monotonic()
+        if c.last_report and now - c.last_report < REPORT_GAP:
+            return c.send({"t": "err", "m": "Slow down"})
+        who = str(m.get("who", "")).strip()
+        cat = str(m.get("cat", ""))
+        text = clean_text(m.get("msg", ""), 300)
+        if not NAME_RX.match(who) or len(text) < 5:
+            return
+        if cat not in REPORT_CATS:
+            cat = "OTHER"
+        c.last_report = now
+        log.warning("REPORT by %s against %s [%s]: %s", c.name, who, cat, text)
+        loop = asyncio.get_running_loop()
+        for admin in ADMIN_NAMES:
+            await loop.run_in_executor(None, self.accounts.warm, admin)
+            self.add_mail(admin, c.name, "Report: %s (%s)" % (who, cat), text)
+
+    # ---- event draw (merged, so nothing that was won is ever lost)
+    def cos_of(self, name):
+        rec = self.accounts._get(name, block=False) or {}
+        x = rec.get("cos") or {}
+        return {"own": list(x.get("own", [])), "spent": int(x.get("spent", 0)), "got": dict(x.get("got", {}))}
+
+    def handle_draw(self, c, m):
+        cos = self.cos_of(c.name)
+        own, got, spent = m.get("own"), m.get("got"), m.get("spent")
+        if isinstance(own, list):
+            cos["own"] = sorted(set(cos["own"]) | {x for x in own if x in DRAW_KEYS})
+        if _num(spent):
+            cos["spent"] = max(cos["spent"], int(clamp(spent, 0, 10_000_000)))
+        if isinstance(got, dict):
+            for ev in DRAW_EVENTS:
+                cells = got.get(ev)
+                if isinstance(cells, list):
+                    new = {int(x) for x in cells if _num(x) and 0 <= x <= 8}
+                    cos["got"][ev] = sorted(new | set(cos["got"].get(ev, [])))
+        self.accounts.update(c.name, cos=cos)
+
+    # ---- profile picture + borders, visible to other players
+    def look_of(self, name):
+        rec = self.accounts._get(name, block=False) or {}
+        return dict(rec["look"]) if rec.get("look") else None
+
+    def save_look(self, name, look, now=False):
+        look.pop("v", None)
+        look["v"] = hashlib.sha1(json.dumps(look, sort_keys=True).encode()).hexdigest()[:10]
+        self.accounts.update(name, now=now, look=look)
+
+    def handle_mylook(self, c, m):
+        owned = set(self.cos_of(c.name)["own"])
+        adm = self.is_admin(c.name)
+
+        def pick(kind, ids, key):
+            v = m.get(key)
+            if v in ids and (v in FREE_IDS or adm or kind + ":" + v in owned):
+                return v
+            return ids[0]
+
+        av = m.get("av")
+        img = m.get("img", "")
+        if not isinstance(img, str) or len(img) > PIC_MAX:
+            img = ""
+        if img:
+            try:
+                if not base64.b64decode(img, validate=True).startswith(b"\xff\xd8"):
+                    img = ""
+            except ValueError:
+                img = ""
+        self.save_look(c.name, {"av": int(av) if _num(av) and -1 <= av <= 7 else -1,
+                                "ab": pick("avatar_border", BORDER_IDS, "ab"),
+                                "cb": pick("chat_border", BORDER_IDS, "cb"),
+                                "ks": pick("kill_style", KILL_IDS, "ks"), "img": img})
+
+    async def looks_async(self, c, m):
+        """{"n": {name: version the phone has}} -> one "look" message per player that changed."""
+        names = m.get("n")
+        if not isinstance(names, dict):
+            return
+        loop = asyncio.get_running_loop()
+        for name, ver in list(names.items())[:8]:
+            if not NAME_RX.match(str(name)):
+                continue
+            if name.lower() not in self.online:
+                await loop.run_in_executor(None, self.accounts.warm, name)
+            look = self.look_of(name)
+            if look and look["v"] != ver:
+                c.send(dict(look, t="look", n=name))
+
+    def del_picture(self, c, name):
+        canon, target = self.find_user(name)
+        look = self.look_of(canon) if canon else None
+        if not look or not look.get("img"):
+            return c.send({"t": "err", "m": "That player has no picture"})
+        look["img"] = ""
+        self.save_look(canon, look, now=True)
+        if target:
+            self.send_acct(target, picgone=True)
+        c.send({"t": "info", "m": "Removed the picture of " + canon})
+        log.info("admin %s removed the picture of %s", c.name, canon)
 
     def announce(self, c, text):
         text = clean_text(text, ANN_MAX_LEN)
@@ -998,6 +1226,8 @@ class Server:
             return
         if self.is_admin(c.name) and text.lower().startswith("/ann "):
             return self.announce(c, text[5:])
+        if self.is_admin(c.name) and text.lower().startswith("/delpic "):
+            return self.del_picture(c, text[8:].strip())
         now = time.monotonic()
         if now - c.last_chat < CHAT_MIN_GAP:
             return c.send({"t": "err", "m": "Slow down"})
@@ -1064,10 +1294,8 @@ class Server:
                 pass
             # A player who has finished the local respawn timer clears flag 32.
             try:
-                if c.hp <= 0.0 and (int(m.get("f", 0)) & 32) == 0:
-                    c.hp = 100.0
-                    c.last_damage_at = 0.0
-                    c.last_hit = None
+                if c.hp <= 0.0 and time.monotonic() - c.dead_at >= DEAD_MIN and (int(m.get("f", 0)) & 32) == 0:
+                    c.revive()
             except (TypeError, ValueError):
                 pass
             g = m.get("g")
@@ -1082,30 +1310,29 @@ class Server:
             except (TypeError, ValueError):
                 return
             target = room.members.get(to)
-            if target is None or target is c or not room.started or room.over:
+            if target is None or target is c or not room.started or room.over or target.hp <= 0.0:
                 return
             if not math.isfinite(damage) or damage <= 0.0:
                 return
             # Bound malformed damage packets while allowing legitimate multi-pellet shotgun hits.
             damage = min(damage, 200.0 if w == 0 else 100.0)
             now = time.monotonic()
-            if target.last_damage_at > 0.0:
-                regen = max(0.0, now - target.last_damage_at - 5.0) * 25.0
-                target.hp = min(100.0, target.hp + regen)
+            target.heal(now)
             dist = 0.0
             if c.pos and target.pos:
                 dist = math.dist(c.pos, target.pos)
             target.hp = max(0.0, target.hp - damage)
-            target.last_damage_at = now
+            target.regen_at = now + REGEN_DELAY
             target.last_hit = {"by": c.id, "t": now, "w": w, "hs": bool(m.get("hs", False)) and w == 0,
                                "g": c.gun if (w == 0 and c.gun in LB_GUNS) else "", "dist": dist}
             hit_msg = dict(m)
             hit_msg["hp"] = round(target.hp, 2)
             target.send(hit_msg)
             if target.hp <= 0.0:
+                target.dead_at = now
                 killer_id = self.score_kill(target, room, {})
                 kill_msg = {"t": "kill", "by": killer_id if killer_id is not None else c.id,
-                            "on": target.id, "w": w, "g": target.gun if target.gun in LB_GUNS else "",
+                            "on": target.id, "w": w, "g": target.gun if target.gun in GUN_IDS else "",
                             "did": "%d_%d" % (target.id, time.time_ns()),
                             "px": round(target.pos[0], 2) if target.pos else 0.0,
                             "py": round(target.pos[1], 2) if target.pos else 0.0,
@@ -1125,14 +1352,10 @@ class Server:
                 room.stats = {}
                 now = time.monotonic()
                 for member in room.members.values():
-                    member.hp = 100.0
-                    member.last_damage_at = 0.0
-                    member.last_hit = None
+                    member.revive()
             room.broadcast(m, except_id=c.id)
         elif t == "respawn":
-            c.hp = 100.0
-            c.last_damage_at = 0.0
-            c.last_hit = None
+            c.revive()
         elif t == "pick":
             room.broadcast(m, except_id=c.id)
         elif t == "shot":
@@ -1158,6 +1381,12 @@ class Server:
         if killer is None or killer is victim:
             return None
         gain, far = kill_points(hs, dist if w == 0 else 0.0)
+        if "hardline" in killer.perks:
+            gain = int(gain * HARDLINE_MULT + 0.5)
+        if "quickfix" in killer.perks:                  # regeneration starts right away
+            now = time.monotonic()
+            killer.heal(now)
+            killer.regen_at = now
         st = room.stat(killer)
         st["k"] += 1
         st["pts"] += gain
@@ -1257,8 +1486,18 @@ class Server:
             self.handle_invite(c, m)
         elif t == "sync":
             self.handle_sync(c, m)
-        elif t in ("agive", "arevoke", "aann"):
+        elif t in ("agive", "arevoke", "aann", "amail"):
             self.handle_admin(c, m)
+        elif t == "draw":
+            self.handle_draw(c, m)
+        elif t == "mylook":
+            self.handle_mylook(c, m)
+        elif t == "perks":
+            self.handle_perks(c, m)
+        elif t == "mail_get":
+            self.handle_mail_get(c, m)
+        elif t == "mail_claim":
+            self.handle_mail_claim(c, m)
 
     async def flush_loop(self):
         while True:
@@ -1311,12 +1550,21 @@ class Server:
                     continue
                 if isinstance(m, dict):
                     mt = m.get("t")
+                    if len(text) > MAX_TEXT and not (c.authed and mt == "mylook"):
+                        continue
+                    if c.authed and mt == "chat" and str(m.get("m", "")).lower().startswith("/delpic ") \
+                            and self.is_admin(c.name):
+                        await self.warm_async({"to": str(m.get("m"))[8:].strip()})
                     if not c.authed and mt == "auth":
                         await self.auth_async(c, m)
                     elif c.authed and mt == "lb":
                         await self.lb_async(c, m)
+                    elif c.authed and mt == "looks":
+                        await self.looks_async(c, m)
+                    elif c.authed and mt == "report":
+                        await self.report_async(c, m)
                     else:
-                        if c.authed and mt in ("freq", "facc", "fdel", "inv", "agive", "arevoke"):
+                        if c.authed and mt in ("freq", "facc", "fdel", "inv", "agive", "arevoke", "amail"):
                             await self.warm_async(m)
                         self.dispatch(c, m)
                     try:
@@ -1401,4 +1649,5 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         pass
-     
+
+ 
