@@ -47,6 +47,7 @@ Protocol (JSON objects):
     {"t":"agive","to":name,"g":gun}           ADMIN: give a locked gun to a player
     {"t":"arevoke","to":name,"g":gun}         ADMIN: take a locked gun away again
     {"t":"aann","m":text}                     ADMIN: global message (chat command "/ann text" does the same)
+    {"t":"apass","to":name,"h":sha256(new password)}   ADMIN: set a new password for a player (not for admins)
     {"t":"perks","p":[ids]}                  equipped perks (hardline / quick fix / fast recover count here)
     {"t":"report","who":name,"cat":..,"msg":..}  player report, lands in the admins' mailbox
     {"t":"mail_get"} {"t":"mail_claim","id":..}
@@ -988,6 +989,8 @@ class Server:
             return self.announce(c, m.get("m", ""))
         if t == "amail":
             return self.handle_admin_mail(c, m)
+        if t == "apass":
+            return self.handle_admin_pass(c, m)
         gun = str(m.get("g", LOCKED_GUNS[0] if LOCKED_GUNS else ""))
         if gun not in LOCKED_GUNS:
             return c.send({"t": "err", "m": "That gun is not locked"})
@@ -1018,6 +1021,27 @@ class Server:
             log.info("admin %s took %s from %s", c.name, gun, canon)
             if target:
                 self.send_acct(target, revoked=gun)
+
+    def handle_admin_pass(self, c, m):
+        """ADMIN: set a new password for a player. The client sends sha256(new password), exactly like a
+        login does; we add a fresh salt + PBKDF2 on top. The player is logged out so the old session ends."""
+        h = str(m.get("h", ""))
+        if not HASH_RX.match(h):
+            return c.send({"t": "err", "m": "Bad password data"})
+        canon, target = self.find_user(m.get("to", ""))
+        if canon is None:
+            return c.send({"t": "err", "m": "Player not found"})
+        if self.is_admin(canon):
+            return c.send({"t": "info", "m": canon + " is an admin - their password is set by KRM_ADMIN_HASH on the server"})
+        salt = secrets.token_hex(16)
+        if not self.accounts.update(canon, now=True, salt=salt, key=Accounts._key(h, salt)):
+            return c.send({"t": "err", "m": "Player not found"})
+        log.info("admin %s reset the password of %s", c.name, canon)
+        if target is not None:
+            target.send({"t": "err", "m": "Your password was changed by an admin - log in again"})
+            target.t.close()
+            self.drop(target)
+        c.send({"t": "info", "m": "New password set for " + canon + (" (they were logged out)" if target else "")})
 
     # ---- perks
     def handle_perks(self, c, m):
@@ -1486,7 +1510,7 @@ class Server:
             self.handle_invite(c, m)
         elif t == "sync":
             self.handle_sync(c, m)
-        elif t in ("agive", "arevoke", "aann", "amail"):
+        elif t in ("agive", "arevoke", "aann", "amail", "apass"):
             self.handle_admin(c, m)
         elif t == "draw":
             self.handle_draw(c, m)
@@ -1564,7 +1588,7 @@ class Server:
                     elif c.authed and mt == "report":
                         await self.report_async(c, m)
                     else:
-                        if c.authed and mt in ("freq", "facc", "fdel", "inv", "agive", "arevoke", "amail"):
+                        if c.authed and mt in ("freq", "facc", "fdel", "inv", "agive", "arevoke", "amail", "apass"):
                             await self.warm_async(m)
                         self.dispatch(c, m)
                     try:
@@ -1650,4 +1674,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
 
- 
+                       
