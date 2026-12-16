@@ -29,7 +29,7 @@ Environment:
 
 Protocol (JSON objects):
   client -> server
-    {"t":"auth","u":name,"h":sha256(password),"reg":bool}
+    {"t":"auth","u":name,"h":sha256(password),"reg":bool,"v":game version}
     {"t":"create","mode":"ffa"|"1v1"} / {"t":"join","code":"ABC12"} / {"t":"leave"}
     {"t":"chat","m":text}                    global chat (account required)
     {"t":"who"}                              list of online players
@@ -52,6 +52,10 @@ Protocol (JSON objects):
     {"t":"report","who":name,"cat":..,"msg":..}  player report, lands in the admins' mailbox
     {"t":"mail_get"} {"t":"mail_claim","id":..}
     {"t":"amail","to":name,"subject":..,"body":..,"coins":N}   ADMIN: mail + coin reward
+    {"t":"acodes"}                            ADMIN: list the active redeem codes  -> {"t":"acodes","items":[..]}
+    {"t":"acode","code":..,"coins":N,"g":gun,"hours":H,"max":M}   ADMIN: create a redeem code
+    {"t":"adelcode","code":..}                ADMIN: delete a redeem code
+    chat text "/codes CODE" (global chat)     redeem a code (never shown to other players)
     {"t":"draw","own":[..],"spent":N,"got":{}}  event draw progress
     {"t":"mylook","av":N,"ab":id,"cb":id,"ks":id,"img":jpg base64}   my picture + borders
     {"t":"looks","n":{name:version}}         ask for other players' looks  -> {"t":"look",...}
@@ -90,7 +94,7 @@ import threading
 import zlib
 import time
 import urllib.request
-from collections import deque
+from collections import Counter, deque
 
 MAX_PLAYERS = 8
 MODES = {"ffa": 8, "1v1": 2}
@@ -111,6 +115,80 @@ CODE_LEN = 5
 NAME_RX = re.compile(r"^[A-Za-z0-9_]{3,12}$")
 HASH_RX = re.compile(r"^[0-9a-fA-F]{64}$")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+# ---- force update --------------------------------------------------------
+# The game sends its GAME_VERSION (the text in main.gd) when it logs in: {"t":"auth",...,"v":"0.7.1"}.
+# The server knows the newest released version from:
+#   KRM_RELEASES_URL    your website's release list, e.g. https://strikezone.x10.mx/api/releases.php
+#                       The server reads it every minute, so when you publish a release in the admin
+#                       section of the website, the update screen starts showing by itself (highest version wins).
+#                       If the website cannot be reached, the last good value is kept (nobody gets locked out).
+#   KRM_LATEST_VERSION  optional: set the version by hand (the higher of the two is used).
+#   * game version equal or higher  -> plays normally, no update screen
+#   * game version lower (or an old build that sends none) -> login is refused and the game shows UPDATE REQUIRED
+#   * both empty (default) -> the check is OFF
+# KRM_UPDATE_URL = the page the UPDATE NOW button opens.
+LATEST_VERSION = os.environ.get("KRM_LATEST_VERSION", "").strip()
+RELEASES_URL = os.environ.get("KRM_RELEASES_URL", "").strip()
+RELEASES_EVERY = float(os.environ.get("KRM_RELEASES_EVERY", "60"))
+UPDATE_URL = os.environ.get("KRM_UPDATE_URL", "https://strikezone.x10.mx/").strip()
+web_latest = ""            # newest version found on the website (last good value)
+
+
+def ver_tuple(v):
+    """'v0.7.2' -> (0, 7, 2); trailing zeros are dropped so 0.8 == 0.8.0; missing/bad -> ()."""
+    out = []
+    for part in str(v or "").strip().lstrip("vV").split("."):
+        mt = re.match(r"\d+", part)
+        out.append(int(mt.group()) if mt else 0)
+    while out and out[-1] == 0:
+        out.pop()
+    return tuple(out)
+
+
+def latest_version():
+    a, b = LATEST_VERSION, web_latest
+    return a if ver_tuple(a) >= ver_tuple(b) else b
+
+
+def too_old(v):
+    lv = latest_version()
+    return bool(lv) and ver_tuple(v) < ver_tuple(lv)
+
+
+def fetch_web_latest():
+    """Highest version in the website's release list ({"rows":[{"version":"0.8",...},...]})."""
+    import urllib.request
+    req = urllib.request.Request(RELEASES_URL, headers={
+        "User-Agent": "Mozilla/5.0 (KRM-server)", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        data = json.loads(r.read(2000000).decode("utf-8"))
+    best = ""
+    for row in data.get("rows", []):
+        v = str(row.get("version", "")).strip().lstrip("vV")
+        if v and ver_tuple(v) > ver_tuple(best):
+            best = v
+    return best
+
+
+async def version_loop():
+    global web_latest
+    loop = asyncio.get_running_loop()
+    failing = False
+    while True:
+        try:
+            v = await loop.run_in_executor(None, fetch_web_latest)
+            if v and v != web_latest:
+                log.info("latest version on the website: %s", v)
+            if v:
+                web_latest = v
+            failing = False
+        except Exception as e:
+            if not failing:
+                log.warning("could not read %s: %s (keeping %r)", RELEASES_URL, e, web_latest)
+            failing = True
+        await asyncio.sleep(max(1.0, RELEASES_EVERY))
+
 
 # ---- admins + locked guns -------------------------------------------------
 # ADMIN_NAMES: these usernames are admins (comma separated in KRM_ADMINS).
@@ -160,6 +238,7 @@ for _e in os.environ.get("KRM_GIFTS", "").split(","):
 GUN_RX = re.compile(r"^[a-z0-9_]{1,24}$")
 ANN_MAX_LEN = 100
 ANN_GAP = 2.0              # seconds between global messages
+DB_STATS_EVERY = float(os.environ.get("KRM_DB_STATS_EVERY", "600"))   # log the database command count this often (seconds)
 SAVE_EVERY = 3.0           # settings are written to disk at most this often
 
 # settings the account keeps (everything else the client sends is ignored)
@@ -275,6 +354,10 @@ class Accounts:
                 self.shards.append((u, t))
         self.db_on = bool(self.shards)
         self._plock = threading.Lock()
+        self._clock = threading.Lock()
+        self._cmds = Counter()           # database commands sent since the last stats log
+        self._nomatch = {}               # lowercase name -> time until which 'no such account' is remembered
+        self._top_cache = {}             # gun -> (time, top list)
         self._pend = {}                  # db key -> json text not yet confirmed written
         self._pthread = None
         self._warm = deque()
@@ -296,8 +379,23 @@ class Accounts:
         """Which database holds this (lowercase) username. crc32 is stable between runs."""
         return zlib.crc32(low.encode()) % len(self.shards)
 
+    def _count(self, path, body):
+        with self._clock:
+            if path == "/pipeline":
+                for c in body:
+                    self._cmds[str(c[0]).upper()] += 1
+            else:
+                self._cmds[str(body[0]).upper()] += 1
+
+    def take_stats(self):
+        with self._clock:
+            out = dict(self._cmds)
+            self._cmds.clear()
+        return out
+
     def _http(self, sh, path, body):
         url, token = self.shards[sh]
+        self._count(path, body)
         req = urllib.request.Request(
             url + path, data=json.dumps(body).encode(), method="POST",
             headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
@@ -323,7 +421,7 @@ class Accounts:
         for _ in range(4):
             try:
                 for sh in range(n):
-                    self._db_cmd(sh, "PING")
+                  self._db_cmd(sh, "PING")
                 last = None
                 break
             except Exception as e:             # noqa: BLE001
@@ -374,6 +472,7 @@ class Accounts:
                 self._pthread.start()
 
     def _worker(self):
+        wait = 5.0
         while True:
             with self._plock:
                 items = dict(self._pend)
@@ -396,7 +495,10 @@ class Accounts:
                         if self._pend.get(k) == v:
                             del self._pend[k]
             if failed:
-                time.sleep(5.0)
+                time.sleep(wait)
+                wait = min(wait * 2, 120.0)      # 5, 10, 20 ... 120 s between retries
+            else:
+                wait = 5.0
 
     def wait_db(self):
         t = self._pthread
@@ -433,7 +535,10 @@ class Accounts:
         if low in self.dirty:
             self.dirty.discard(low)
             self._queue(low)
-        self.cache.pop(low, None)
+        if low not in self.cache:
+            return
+        self._warm.append(low)               # bounded: the oldest ones are dropped below
+        self._trim_warm()
 
     def warm(self, name):
         """Load a (possibly offline) user into memory, from a worker thread, before a sync handler needs it."""
@@ -442,13 +547,21 @@ class Accounts:
         low = str(name).lower()
         if low in self.cache:
             return
+        if self._nomatch.get(low, 0.0) > time.monotonic():
+            return
         try:
             rec = self._get(name)
         except DBError:
             return
         if rec is None:
+            if len(self._nomatch) > 2000:
+                self._nomatch.clear()
+            self._nomatch[low] = time.monotonic() + 120.0
             return
         self._warm.append(low)
+        self._trim_warm()
+
+    def _trim_warm(self):
         while len(self._warm) > self.WARM_MAX:
             old = self._warm.popleft()
             if not self.keep(old) and old not in self.dirty:
@@ -526,6 +639,15 @@ class Accounts:
         rows = sorted(((r["name"], int(r.get("lb", {}).get(g, 0))) for r in list(self.cache.values())), key=lambda x: -x[1])
         return [[a, b] for a, b in rows if b > 0][:n]
 
+    def lb_top_cached(self, g, ttl):
+        """Top 10 of a gun, shared by tags and the leaderboard screen (one database read per `ttl` seconds)."""
+        now = time.monotonic()
+        hit = self._top_cache.get(g)
+        if hit is None or not self.db_on or now - hit[0] > ttl:
+            hit = (now, self.lb_top(g, TAG_TOP))
+            self._top_cache[g] = hit
+        return hit[1]
+
     def lb_rank(self, name, g):
         """-> (rank 1.., points) or (0, 0)"""
         rec = self._get(name)
@@ -538,17 +660,24 @@ class Accounts:
         better = sum(1 for x in list(self.cache.values()) if int(x.get("lb", {}).get(g, 0)) > score)
         return better + 1, score
 
-    def lb_tag(self, name):
-        """The best leaderboard spot of a player as "gun:rank" (only the top 10), else empty."""
+    def lb_tag(self, name, fresh=()):
+        """The best leaderboard spot of a player as "gun:rank" (only the top 10), else empty.
+        Read from the cached top 10 lists (5 minutes old at most, 20 s for the guns in `fresh`, e.g. the
+        guns that just got points), so a login costs no database command at all."""
         try:
             rec = self._get(name)
+            if rec is None:
+                return ""
             best = None
             for g in LB_GUNS:
-                if int((rec or {}).get("lb", {}).get(g, 0)) <= 0:
+                if int(rec.get("lb", {}).get(g, 0)) <= 0:
                     continue
-                r, _ = self.lb_rank(name, g)
-                if 0 < r <= TAG_TOP and (best is None or r < best[1]):
-                    best = (g, r)
+                top = self.lb_top_cached(g, 20.0 if g in fresh else 300.0)
+                for i, row in enumerate(top[:TAG_TOP]):
+                    if row[0] == rec["name"]:
+                        if best is None or i + 1 < best[1]:
+                            best = (g, i + 1)
+                        break
             return "%s:%d" % best if best else ""
         except Exception:                      # noqa: BLE001
             return ""
@@ -601,7 +730,14 @@ class Accounts:
         rec = self._get(name, block=False)
         if rec is None:
             return False
-        rec.update(fields)
+        # a write that changes nothing is skipped (the game re-sends the same settings, picture and
+        # cosmetics on every login; each of those used to rewrite the whole account, picture included).
+        # the same dict/list object = the caller changed the stored object itself, so we cannot compare: save to be safe.
+        changed = {k: v for k, v in fields.items()
+                   if (isinstance(v, (dict, list)) and rec.get(k) is v) or rec.get(k) != v}
+        if not changed:
+            return True
+        rec.update(changed)
         self._mark(rec["name"].lower(), now)
         return True
 
@@ -611,6 +747,68 @@ class Accounts:
             return None
         ok = hmac.compare_digest(rec["key"], self._key(client_hash, rec["salt"]))
         return rec["name"] if ok else None
+
+
+# ------------------------------------------------------------------ redeem codes
+CODES_KEY = "krm:codes"
+CODE_RX = re.compile(r"^[A-Za-z0-9_-]{3,20}$")
+CODES_MAX = 100                    # active codes at once
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+class Codes:
+    """Redeem codes made by admins: CODE -> {id, code, coins, gun, exp, max, used, by}.
+    Loaded once at start, saved only when something changed (database key krm:codes, or a file next to the
+    accounts file). A player can use a code once; `rd` in the account remembers the ids they used."""
+
+    def __init__(self, accounts, path):
+        self.acc = accounts
+        self.path = path
+        self.items = {}
+        self.dirty = False
+        self.ok = True             # False when the saved codes could not be read: never overwrite them then
+
+    def load(self):
+        try:
+            txt = None
+            if self.acc.db_on:
+                txt = self.acc._db_cmd(0, "GET", CODES_KEY)
+            elif os.path.exists(self.path):
+                with open(self.path, "r", encoding="utf-8") as f:
+                    txt = f.read()
+            data = json.loads(txt) if txt else {}
+            if isinstance(data, dict):
+                self.items = {k: v for k, v in data.items() if isinstance(v, dict) and "id" in v and "exp" in v}
+            log.info("redeem codes loaded: %d", len(self.items))
+        except Exception as e:                 # noqa: BLE001
+            self.ok = False
+            log.error("could not read the redeem codes (%s) - codes are switched off so the saved ones are not overwritten", e)
+
+    def snapshot(self):
+        return json.dumps(self.items)
+
+    def write(self, txt):
+        """Worker thread."""
+        if self.acc.db_on:
+            self.acc._db_cmd(0, "SET", CODES_KEY, txt)
+            return
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(self.path)), suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(txt)
+        os.replace(tmp, self.path)
+
+    def purge(self, now):
+        """Drop codes that expired or have no uses left."""
+        for k in [k for k, e in self.items.items()
+                  if e["exp"] <= now or (e.get("max", 0) and e.get("used", 0) >= e["max"])]:
+            del self.items[k]
+            self.dirty = True
+
+    def random_code(self):
+        while True:
+            c = "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))
+            if c not in self.items:
+                return c
 
 
 # ------------------------------------------------------------------ transport
@@ -653,7 +851,7 @@ class Transport:
         return await self._recv_ws()
 
     async def _recv_ws(self):
-        rd = self.reader.readexactly
+     rd = self.reader.readexactly
         msg = bytearray()
         while True:
             b0, b1 = await rd(2)
@@ -742,6 +940,8 @@ class Client:
         self.dead_at = 0.0
         self.perks = []
         self.last_report = 0.0
+        self.last_code = 0.0
+        self.code_fails = []
 
     def heal(self, now):
         """Apply the regeneration the game has done since the last check."""
@@ -805,6 +1005,7 @@ class Server:
         self.accounts = accounts
         self.accounts.keep = lambda low: low in self.online
         self.auto_create = auto_create
+        self.codes = Codes(accounts, os.path.splitext(accounts.path)[0] + "_codes.json")
         self.rooms = {}
         self.online = {}           # lowercase username -> Client
         self.next_id = 1
@@ -856,6 +1057,11 @@ class Server:
             return None, "Server busy, try again in a moment"
 
     async def auth_async(self, c, m):
+        if too_old(m.get("v", "")):
+            log.info("blocked old version %r from %s", m.get("v", ""), c.addr)
+            return c.send({"t": "auth", "ok": False, "update": True,
+                           "latest": latest_version(), "url": UPDATE_URL,
+                           "err": "Update required! Download the latest version at " + UPDATE_URL})
         name = str(m.get("u", "")).strip()
         h = str(m.get("h", ""))
         reg = bool(m.get("reg", False))
@@ -991,6 +1197,8 @@ class Server:
             return self.handle_admin_mail(c, m)
         if t == "apass":
             return self.handle_admin_pass(c, m)
+        if t in ("acodes", "acode", "adelcode"):
+            return self.handle_admin_codes(c, m)
         gun = str(m.get("g", LOCKED_GUNS[0] if LOCKED_GUNS else ""))
         if gun not in LOCKED_GUNS:
             return c.send({"t": "err", "m": "That gun is not locked"})
@@ -1248,6 +1456,9 @@ class Server:
         text = clean_text(m.get("m", ""), CHAT_MAX_LEN)
         if not text:
             return
+        parts = text.split(None, 1)
+        if parts and parts[0].lower() in ("/codes", "/code"):
+            return self.redeem(c, parts[1] if len(parts) > 1 else "")      # never shown to the other players
         if self.is_admin(c.name) and text.lower().startswith("/ann "):
             return self.announce(c, text[5:])
         if self.is_admin(c.name) and text.lower().startswith("/delpic "):
@@ -1261,6 +1472,112 @@ class Server:
         out = {"t": "chat", "n": c.name, "m": text, "tg": c.tag}
         for o in self.online.values():
             o.send(out)
+
+    # ---- redeem codes
+    def redeem(self, c, raw):
+        now = time.time()
+        mono = time.monotonic()
+        if mono - c.last_code < 1.5:
+            return c.send({"t": "err", "m": "Slow down"})
+        c.last_code = mono
+        c.code_fails = [x for x in c.code_fails if now - x < 60]
+        if len(c.code_fails) >= 5:
+            return c.send({"t": "err", "m": "Too many wrong codes. Try again in a minute."})
+        code = str(raw).strip().upper()
+        if not code:
+            return c.send({"t": "info", "m": "Type  /codes YOURCODE  to redeem a code"})
+
+        def fail(msg):
+            c.code_fails.append(now)
+            c.send({"t": "err", "m": msg})
+
+        if not CODE_RX.match(code):
+            return fail("Invalid code")
+        self.codes.purge(now)
+        ent = self.codes.items.get(code)
+        if ent is None:
+            return fail("Invalid or expired code")
+        rec = self.accounts._get(c.name, block=False)
+        if rec is None:
+            return c.send({"t": "err", "m": "Try again in a moment"})
+        done = list(rec.get("rd", []))
+        if ent["id"] in done:
+            return c.send({"t": "err", "m": "You already redeemed this code"})
+        gun = str(ent.get("gun", ""))
+        give_gun = bool(gun) and gun in LOCKED_GUNS and gun not in self.owned(c.name)
+        coins = int(ent.get("coins", 0))
+        if coins <= 0 and not give_gun:
+            return c.send({"t": "err", "m": "You already own the gun from this code"})
+        fields = {}
+        if coins > 0:
+            fields["coin_pts"] = self.accounts.stats(c.name)[0] + coins * 100
+        if give_gun:
+            guns = self.accounts.profile(c.name)[1]
+            guns.append(gun)
+            fields["guns"] = guns
+        done.append(ent["id"])
+        fields["rd"] = done[-200:]
+        self.accounts.update(c.name, now=True, **fields)
+        ent["used"] = int(ent.get("used", 0)) + 1
+        self.codes.dirty = True
+        got = []
+        if coins > 0:
+            got.append("+%d coins" % coins)
+        if give_gun:
+            got.append(gun.upper())
+        c.send({"t": "info", "m": "Code redeemed!  " + "  ".join(got)})
+        self.send_acct(c, gift=gun if give_gun else None)
+        log.info("%s redeemed code %s (%s)", c.name, code, " ".join(got))
+
+    def codes_msg(self):
+        now = time.time()
+        self.codes.purge(now)
+        items = sorted(self.codes.items.values(), key=lambda e: e["exp"])
+        return {"t": "acodes", "items": [
+            {"code": e["code"], "coins": int(e.get("coins", 0)), "g": e.get("gun", ""),
+             "left": int(e["exp"] - now), "max": int(e.get("max", 0)), "used": int(e.get("used", 0))}
+            for e in items]}
+
+    def handle_admin_codes(self, c, m):
+        t = m["t"]
+        now = time.time()
+        if not self.codes.ok:
+            return c.send({"t": "err", "m": "Codes are unavailable (the saved codes could not be read)"})
+        if t == "acode":
+            raw = str(m.get("code", "")).strip()
+            code = raw.upper() if raw else self.codes.random_code()
+            if not CODE_RX.match(code):
+                return c.send({"t": "err", "m": "Code: 3-20 letters, numbers, - or _"})
+            coins, hours, mx = m.get("coins", 0), m.get("hours", 24), m.get("max", 0)
+            gun = str(m.get("g", ""))
+            if not (_num(coins) and 0 <= coins <= MAIL_COINS_MAX):
+                return c.send({"t": "err", "m": "Bad coin amount"})
+            if not (_num(hours) and 1 <= hours <= 8760):
+                return c.send({"t": "err", "m": "Valid time: 1 hour to 365 days"})
+            if not (_num(mx) and 0 <= mx <= 1_000_000):
+                return c.send({"t": "err", "m": "Bad max uses"})
+            if gun and gun not in LOCKED_GUNS:
+                return c.send({"t": "err", "m": "That gun is not locked"})
+            if int(coins) <= 0 and not gun:
+                return c.send({"t": "err", "m": "Add a coin reward or a gun"})
+            self.codes.purge(now)
+            if code in self.codes.items:
+                return c.send({"t": "err", "m": "That code already exists"})
+            if len(self.codes.items) >= CODES_MAX:
+                return c.send({"t": "err", "m": "Too many active codes - delete some first"})
+            self.codes.items[code] = {"id": secrets.token_hex(4), "code": code, "coins": int(coins), "gun": gun,
+                                      "exp": now + int(hours) * 3600, "max": int(mx), "used": 0, "by": c.name}
+            self.codes.dirty = True
+            c.send({"t": "info", "m": "Code %s created" % code})
+            log.info("admin %s created code %s (%d coins, gun %r, %dh, max %d)", c.name, code, int(coins), gun, int(hours), int(mx))
+        elif t == "adelcode":
+            code = str(m.get("code", "")).strip().upper()
+            if self.codes.items.pop(code, None) is None:
+                return c.send({"t": "err", "m": "No such active code"})
+            self.codes.dirty = True
+            c.send({"t": "info", "m": "Code %s deleted" % code})
+            log.info("admin %s deleted code %s", c.name, code)
+        c.send(self.codes_msg())
 
     def handle_who(self, c, m):
         players = []
@@ -1438,7 +1755,7 @@ class Server:
 
     def payout_blocking(self, name, st):
         res = self.accounts.payout(name, st["pts"], st["guns"])
-        res["tag"] = self.accounts.lb_tag(name)
+        res["tag"] = self.accounts.lb_tag(name, fresh=set(res["gains"]))
         return res
 
     async def payout_async(self, entries, extra):
@@ -1446,7 +1763,7 @@ class Server:
         for c, st in entries:
             try:
                 res = await loop.run_in_executor(None, self.payout_blocking, c.name, st)
-            except Exception as e:                      # noqa: BLE001
+        except Exception as e:                      # noqa: BLE001
                 log.warning("payout for %s failed: %s", c.name, e)
                 continue
             c.tag = res["tag"]
@@ -1464,13 +1781,9 @@ class Server:
             log.info("match paid %s: %d points, %d gun points", c.name, st["pts"], sum(res["gains"].values()))
 
     def lb_blocking(self, name, g):
-        now = time.monotonic()
-        hit = self._lb_cache.get(g)
-        if hit is None or now - hit[0] > 20.0:
-            hit = (now, self.accounts.lb_top(g, 10))
-            self._lb_cache[g] = hit
+        top = self.accounts.lb_top_cached(g, 20.0)
         rank, pts = self.accounts.lb_rank(name, g)
-        return hit[1], [rank, pts]
+        return top, [rank, pts]
 
     async def lb_async(self, c, m):
         g = str(m.get("g", ""))
@@ -1510,7 +1823,7 @@ class Server:
             self.handle_invite(c, m)
         elif t == "sync":
             self.handle_sync(c, m)
-        elif t in ("agive", "arevoke", "aann", "amail", "apass"):
+        elif t in ("agive", "arevoke", "aann", "amail", "apass", "acodes", "acode", "adelcode"):
             self.handle_admin(c, m)
         elif t == "draw":
             self.handle_draw(c, m)
@@ -1524,9 +1837,26 @@ class Server:
             self.handle_mail_claim(c, m)
 
     async def flush_loop(self):
+        since = 0.0
         while True:
             await asyncio.sleep(SAVE_EVERY)
             self.accounts.flush()
+            if self.codes.dirty and self.codes.ok:
+                self.codes.dirty = False
+                try:
+                    await asyncio.get_running_loop().run_in_executor(None, self.codes.write, self.codes.snapshot())
+                except Exception as e:             # noqa: BLE001
+                    self.codes.dirty = True
+                    log.warning("could not save the redeem codes (%s) - will retry", e)
+            since += SAVE_EVERY
+            if DB_STATS_EVERY > 0 and since >= DB_STATS_EVERY:
+                st = self.accounts.take_stats()
+                total = sum(st.values())
+                if total:
+                    log.info("database commands in the last %d min: %d (about %d per day at this rate) - %s",
+                             since // 60, total, total * 86400 // since,
+                             ", ".join("%s %d" % kv for kv in sorted(st.items(), key=lambda kv: -kv[1])))
+                since = 0.0
 
     def drop(self, c):
         self.leave_room(c)
@@ -1651,6 +1981,7 @@ async def main():
                         format="%(asctime)s %(levelname)s %(message)s")
     auto = os.environ.get("KRM_AUTO_CREATE", "1") != "0"
     srv = Server(Accounts(args.accounts), auto)
+    srv.codes.load()
     server = await asyncio.start_server(srv.on_connect, args.host, args.port,
                                         limit=MAX_LINE * 2)
     log.info("KRM server listening on %s:%d (auto-create accounts: %s)",
@@ -1659,13 +1990,23 @@ async def main():
         log.warning("KRM_ADMIN_HASH is not set: whoever registers %s first becomes admin. "
                     "Set KRM_ADMIN_HASH to the sha256 of your password.", ", ".join(ADMIN_NAMES))
     flusher = asyncio.create_task(srv.flush_loop())
+    vtask = asyncio.create_task(version_loop()) if RELEASES_URL else None
+    if RELEASES_URL:
+        log.info("reading the latest version from %s every %ss", RELEASES_URL, RELEASES_EVERY)
     try:
         async with server:
             await server.serve_forever()
     finally:
         flusher.cancel()
+        if vtask is not None:
+            vtask.cancel()
         srv.accounts.flush()
         srv.accounts.wait_db()
+        if srv.codes.dirty and srv.codes.ok:
+            try:
+                srv.codes.write(srv.codes.snapshot())
+            except Exception as e:                 # noqa: BLE001
+                log.warning("could not save the redeem codes on shutdown: %s", e)
 
 
 if __name__ == "__main__":
@@ -1674,4 +2015,3 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
 
-                       
