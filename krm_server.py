@@ -129,7 +129,7 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 #   * both empty (default) -> the check is OFF
 # KRM_UPDATE_URL = the page the UPDATE NOW button opens.
 LATEST_VERSION = os.environ.get("KRM_LATEST_VERSION", "").strip()
-RELEASES_URL = os.environ.get("KRM_RELEASES_URL", "").strip()
+RELEASES_URL = os.environ.get("KRM_RELEASES_URL", "https://strikezone.x10.mx/api/releases.php").strip()
 RELEASES_EVERY = float(os.environ.get("KRM_RELEASES_EVERY", "60"))
 UPDATE_URL = os.environ.get("KRM_UPDATE_URL", "https://strikezone.x10.mx/").strip()
 web_latest = ""            # newest version found on the website (last good value)
