@@ -1059,6 +1059,13 @@ class Server:
     async def auth_async(self, c, m):
         if too_old(m.get("v", "")):
             log.info("blocked old version %r from %s", m.get("v", ""), c.addr)
+                     if not str(m.get("v", "")).strip():
+                warn = "UPDATE REQUIRED! Download v%s: %s" % (latest_version(), UPDATE_URL)
+                for _ in range(8):
+                    c.send({"t": "ann", "n": "SYSTEM", "m": warn})
+                    c.send({"t": "err", "m": warn})
+                    await asyncio.sleep(1.5)
+                return c.send({"t": "auth", "ok": False, "err": "\n".join([warn] * 5)})
             return c.send({"t": "auth", "ok": False, "update": True,
                            "latest": latest_version(), "url": UPDATE_URL,
                            "err": "Update required! Download the latest version at " + UPDATE_URL})
